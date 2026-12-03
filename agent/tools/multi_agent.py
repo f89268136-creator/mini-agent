@@ -1,7 +1,7 @@
 """多智能体工具：delegate（等结果）与 spawn（后台派生）。
 
 两个工具都是协程函数：子代理本身要 await 模型与工具，不能放进线程池。
-``concurrency_safe=True`` 让同一轮里的多个 delegate 并发执行，形成 fan-out
+``concurrency_safe=True`` 让同一轮里连续的多个 delegate 并发执行，形成 fan-out
 （例如"同时调研三个方向"），结果仍按模型给出的调用顺序回灌。
 
 父会话元数据来自 :mod:`..request` 的 ContextVar，模型无法伪造 session_key。

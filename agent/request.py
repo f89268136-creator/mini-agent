@@ -17,7 +17,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Awaitable, Callable, Iterator
+from typing import Any, Awaitable, Callable, Iterator
 
 ApprovalCallback = Callable[[str, dict], Awaitable[bool]]
 
@@ -33,6 +33,8 @@ class RequestContext:
     background_ready: bool = False
     # 有副作用工具的执行确认；None 表示当前渠道没有确认能力，按拒绝处理。
     approval: ApprovalCallback | None = None
+    # 意图识别结果（IntentDecision）；工具只读，不能由模型伪造。
+    intent: Any | None = None
 
 
 _current: ContextVar[RequestContext | None] = ContextVar(

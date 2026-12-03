@@ -30,7 +30,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
-from ..memory.scope import memory_scope
+from ..memory.scope import current_scope, memory_scope
 from ..providers import LLMProvider
 from ..providers.base import Message
 from ..utils.tracing import observation, suppress_turn_recording
@@ -317,7 +317,16 @@ class SubagentManager:
             Message(role="system", content=self._system_prompt()),
             Message(role="user", content=task),
         ]
-        scope = memory_scope(session_key) if session_key else contextlib.nullcontext()
+        parent_scope = current_scope()
+        scope = (
+            memory_scope(
+                session_key,
+                user_key=parent_scope.user_key if parent_scope else None,
+                cross_session=parent_scope.cross_session if parent_scope else False,
+            )
+            if session_key
+            else contextlib.nullcontext()
+        )
         # 子代理有自己的 subagent.* 观察；它的工具/记忆不并入父回合的评测包，
         # 也避免 spawn 的后台任务在父回合结束后继续写入旧记录。
         with suppress_turn_recording(), scope:

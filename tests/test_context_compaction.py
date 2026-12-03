@@ -304,7 +304,9 @@ class ContextBuilderTests(unittest.IsolatedAsyncioTestCase):
                 calls.append((key, query))
                 return ""
 
-        builder = ContextBuilder("SYS", _Backend(), max_chars=100_000)
+        builder = ContextBuilder(
+            "SYS", _Backend(), max_chars=100_000, memory_cross_session=False
+        )
         await builder.abuild(
             "sdk:u",
             [

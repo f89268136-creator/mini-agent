@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import os
 import socket
 import sys
@@ -174,6 +175,7 @@ def run_preflight(
     checks: list[CheckResult] = [_check_python(), _check_dependencies()]
     checks.append(_check_config(report))
     checks.append(_check_state_dirs(report.config))
+    checks.append(_check_feishu(report.config))
 
     web_port = report.config.web_port
     port_shifted = False
@@ -249,6 +251,32 @@ def _check_config(report: ConfigReport) -> CheckResult:#
     if report.paths:
         return CheckResult("config", "ok", "配置来源: " + " -> ".join(report.paths))
     return CheckResult("config", "ok", "未使用配置文件，全部取默认值与环境变量")
+
+
+def _check_feishu(config) -> CheckResult:
+    """飞书渠道的可选依赖与凭据检查；未启用时恒为 ok。"""
+    if "feishu" not in config.channels:
+        return CheckResult("feishu", "ok", "未启用飞书渠道")
+    missing = []
+    if not config.feishu_app_id:
+        missing.append("feishu_app_id")
+    if not config.feishu_app_secret:
+        missing.append("feishu_app_secret")
+    if missing:
+        return CheckResult(
+            "feishu",
+            "error",
+            "飞书渠道尚未连接（缺少 " + "、".join(missing) + "）",
+            "运行 mini-agent feishu-login 扫码连接飞书",
+        )
+    if importlib.util.find_spec("lark_oapi") is None:
+        return CheckResult(
+            "feishu",
+            "error",
+            "未安装飞书渠道依赖 lark-oapi",
+            'python -m pip install "mini-agent[feishu]"',
+        )
+    return CheckResult("feishu", "ok", "飞书渠道依赖与凭据已就绪")
 
 
 def _check_state_dirs(config) -> CheckResult:

@@ -1,10 +1,12 @@
 """命令行入口：``mini-agent``（也可 ``python -m mini_agent`` 或用 run.py）。
 
-默认（无参数）是"本机应用式启动"：先做预检，再打开 Web 界面；
-首次运行落在设置页，配置完成后直接进入对话。
+默认（无参数）是"本机应用式启动"：先做预检，再启动配置中的
+Web/飞书/Echo 等渠道（CLI 仍留给 ``chat``）；首次运行落在设置页。
 
 子命令：
-    无参数 / web   默认 Web 界面（未配置时打开设置页）
+    无参数         启动配置中的渠道（自动包含 Web；未配置时打开设置页）
+    web            只启动 Web 渠道
+    feishu-login   扫码连接飞书（自动创建应用）
     chat           终端交互对话
     login          终端凭据向导（写入系统钥匙串）
     doctor         环境诊断
@@ -76,7 +78,8 @@ def build_parser() -> argparse.ArgumentParser:
         description="mini_agent：面向生产的轻量异步 AI Agent 运行时",
         epilog=(
             "快速开始:\n"
-            "  mini-agent              # 打开本机 Web 界面；首次运行进入设置页\n"
+            "  mini-agent              # 启动配置中的渠道（含 Web）；首次运行进入设置页\n"
+            "  mini-agent feishu-login # 扫码连接飞书（自动创建应用、密钥入钥匙串）\n"
             "  mini-agent login        # 终端向导：把密钥存入系统钥匙串\n"
             "  mini-agent chat         # 终端对话\n"
             "  mini-agent doctor       # 环境诊断\n"
@@ -105,8 +108,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "command",
         nargs="?",
-        choices=("chat", "web", "login", "doctor", "init"),
-        help="chat=终端对话；web=本机 Web；login=凭据向导；doctor=诊断；init=生成配置",
+        choices=("chat", "web", "feishu-login", "login", "doctor", "init"),
+        help="chat=终端对话；web=只启动 Web；feishu-login=扫码连接飞书；login=模型凭据向导；doctor=诊断；init=生成配置",
     )
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument(
@@ -205,6 +208,8 @@ def _resolve_command(args) -> str | None:
         return "doctor"
     if command == "login":
         return "login"
+    if command == "feishu-login":
+        return "feishu-login"
     if args.check:
         return "check"
     if args.message is not None:
@@ -224,6 +229,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if command == "init":
         return _run_init(args.config, model=args.model, base_url=args.base_url)
+    if command == "feishu-login":
+        return _run_feishu_login(args.config)
 
     web_mode = command in ("start", "web")
     instance_lock: InstanceLock | None = None
@@ -243,6 +250,17 @@ def main(argv: list[str] | None = None) -> int:
     try:
         # 宽松加载：坏配置也要能把 Web 修复页面开起来；真正阻塞与否交给 preflight。
         report = load_config_report(args.config)
+        if (
+            command == "start"
+            and not service_mode()
+            and sys.stdin.isatty()
+            and _needs_feishu_login(report.config)
+        ):
+            print("飞书渠道尚未连接，开始扫码授权……")
+            code = _run_feishu_login(args.config)
+            if code != 0:
+                return code
+            report = load_config_report(args.config)
         overrides: dict[str, object] = {}
         if args.model:
             overrides["model"] = args.model
@@ -255,7 +273,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.web_port is not None:
             overrides["web_port"] = args.web_port
         if web_mode:
-            overrides["channels"] = ["web"]
+            overrides["channels"] = _web_channels(report.config, command)
         if overrides:
             report.config = replace(report.config, **overrides)
         config = report.config
@@ -312,6 +330,57 @@ def main(argv: list[str] | None = None) -> int:
             lock=instance_lock,
         )
     )
+
+
+def _web_channels(config, command: str) -> list[str]:
+    """默认启动装配配置里的非 CLI 渠道；显式 ``web`` 只启动 Web。"""
+    if command == "web":
+        return ["web"]
+    configured = [name for name in config.channels if name != "cli"]
+    if "web" not in configured:
+        configured.append("web")
+    return configured
+
+
+def _needs_feishu_login(config) -> bool:
+    """默认启动时，飞书已启用但还没有可用凭证。"""
+    if "feishu" not in config.channels:
+        return False
+    if config.feishu_app_id and config.feishu_app_secret:
+        return False
+    return importlib.util.find_spec("lark_oapi") is not None
+
+
+def _run_feishu_login(config_path: str | None) -> int:
+    """扫码创建飞书应用，凭据进钥匙串，App ID/domain 写入配置。"""
+    from .channels.feishu_login import print_qr, register, save_result
+
+    try:
+        from .config import load_file_config
+
+        domain = load_file_config(config_path).feishu_domain
+        if domain not in ("feishu", "lark"):
+            domain = "feishu"
+        print(f"正在生成飞书授权二维码（domain={domain}）……")
+        print("二维码约 5 分钟有效；过期会自动刷新。请保持此窗口运行，扫码后等待授权完成。")
+        result = register(
+            domain,
+            on_qr=print_qr,
+            on_expire=lambda: print("二维码已过期，正在生成新的二维码……"),
+        )
+        if result is None:
+            print("飞书授权未完成（超时或用户取消）。")
+            return 1
+        path, source = save_result(result, config_path)
+        print("\n飞书应用已连接。")
+        print(f"  App ID: {result['app_id']}")
+        print(f"  Domain: {result.get('domain', domain)}")
+        print(f"  凭据存储: {source}")
+        print(f"  配置文件: {path}")
+        return 0
+    except Exception as exc:  # noqa: BLE001 - CLI 只打印可读错误
+        print(f"飞书授权失败: {exc}", file=sys.stderr)
+        return 1
 
 
 def _instance_key(args) -> str:
@@ -877,7 +946,8 @@ async def _run_web(
     config_path: str | None = None,
     lock: InstanceLock | None = None,
 ) -> None:
-    """Web 模式：只装配 web 渠道，常驻服务直到 Ctrl+C 或界面退出。
+    """Web 模式：装配配置中的非 CLI 渠道（并确保包含 Web），常驻服务直到
+    Ctrl+C 或界面退出。
 
     ``allow_setup=True`` 时即使缺凭据也照常启动：首页会 302 到设置页，
     ``/readyz`` 保持 503，配置保存后热重建 provider 并自动变为就绪。
@@ -992,7 +1062,7 @@ def _open_browser_later(url: str) -> None:
 
 
 async def _run_interactive(config, session_key: str) -> None:
-    bot = MiniBot(config)
+    bot = MiniBot(replace(config, channels=["cli"]))
     cli_channel = bot.channels.get("cli")
     if cli_channel is not None:
         cli_channel.session_key = session_key

@@ -204,3 +204,20 @@ def _first_line(body: str) -> str:
         if text:
             return text
     return ""
+
+
+# ----------------------------------------------------------------------
+# 进程级注册表：供 load_skill 工具按名加载正文
+# ----------------------------------------------------------------------
+_registry: SkillRegistry | None = None
+
+
+def configure_skill_registry(registry: SkillRegistry | None) -> None:
+    """登记当前进程使用的技能目录；AgentLoop 装配时调用。"""
+    global _registry
+    _registry = registry
+
+
+def get_skill_registry() -> SkillRegistry | None:
+    """返回当前技能目录；未装配或禁用时 load_skill 不可用。"""
+    return _registry

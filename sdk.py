@@ -21,7 +21,8 @@ from pathlib import Path
 
 from .agent.commands import CommandHandler
 from .agent.context import ContextBuilder
-from .agent.skills import SkillRegistry
+from .agent.intent import build_intent_router
+from .agent.skills import SkillRegistry, configure_skill_registry
 from .agent.loop import AgentLoop
 from .agent.runner import AgentRunner
 from .agent.subagent import SubagentManager
@@ -162,6 +163,11 @@ _READONLY_CONFIG_FIELDS = (
     "credential_source",
     "workspace",
     "channels",
+    "feishu_app_id",
+    "feishu_app_secret",
+    "feishu_domain",
+    "feishu_group_policy",
+    "feishu_allowed_chats",
     "echo_port",
     "web_port",
     "max_queue_size",
@@ -169,6 +175,16 @@ _READONLY_CONFIG_FIELDS = (
     "sessions_dir",
     "memory_backend",
     "memory_dir",
+    "memory_cross_session",
+    "memory_user_id",
+    "checkpoint_enabled",
+    "checkpoint_dir",
+    "checkpoint_max_file_mb",
+    "intent_enabled",
+    "intent_mode",
+    "intent_confidence_threshold",
+    "intent_examples_path",
+    "intent_llm_enabled",
     "todos_dir",
     "knowledge_dir",
     "knowledge_chunk_size",
@@ -289,10 +305,16 @@ class MiniBot:
             enabled=self.config.skills_enabled,
         )
         self.skills.scan()
+        # 必须在 ContextBuilder 之前登记：工具 Schema 的 token 估算依赖
+        # load_skill 是否可见，否则预算会少算一份 Schema。
+        configure_skill_registry(self.skills)
         self.context = self._build_context(self.config)
         self.runner = AgentRunner(
             build_provider(self.config),
             self.config.max_iterations,
+        )
+        self.intent = build_intent_router(
+            self.config, self.runner.provider, self.skills
         )
         self.subagents = self._build_subagents(self.config, self.runner.provider)
         self.channels: dict[str, Channel] = build_channels(
@@ -300,6 +322,14 @@ class MiniBot:
             self.bus,
             echo_port=self.config.echo_port,
             web_port=self.config.web_port,
+            feishu_app_id=self.config.feishu_app_id,
+            feishu_app_secret=self.config.feishu_app_secret,
+            feishu_domain=self.config.feishu_domain,
+            feishu_group_policy=self.config.feishu_group_policy,
+            feishu_stream=self.config.feishu_stream,
+            feishu_allowed_chats=self.config.feishu_allowed_chats,
+            feishu_max_message_chars=self.config.feishu_max_message_chars,
+            feishu_max_chunks=self.config.feishu_max_chunks,
         )
         self.loop = AgentLoop(
             self.bus,
@@ -320,6 +350,12 @@ class MiniBot:
             context_keep_turns=self.config.context_keep_turns,
             context_summary_max_chars=self.config.context_summary_max_chars,
             skills=self.skills,
+            memory_cross_session=self.config.memory_cross_session,
+            memory_user_id=self.config.memory_user_id,
+            checkpoint_enabled=self.config.checkpoint_enabled,
+            checkpoint_dir=self.config.checkpoint_dir,
+            checkpoint_max_file_mb=self.config.checkpoint_max_file_mb,
+            intent_router=self.intent,
         )
         web_channel = self.channels.get("web")
         if isinstance(web_channel, WebChannel):
@@ -352,6 +388,8 @@ class MiniBot:
             max_chars=config.prompt_max_chars,
             max_tokens=config.prompt_max_tokens,
             memory_inject_chars=config.memory_inject_chars,
+            memory_cross_session=config.memory_cross_session,
+            memory_user_id=config.memory_user_id,
             todo=self.todo,
             todo_inject_chars=config.todo_inject_chars,
             workspace=config.workspace,
@@ -416,6 +454,8 @@ class MiniBot:
             name: getattr(self.config, name) for name in _READONLY_CONFIG_FIELDS
         }
         readonly["channels"] = list(self.config.channels)
+        if readonly.get("feishu_app_secret"):
+            readonly["feishu_app_secret"] = "***"
         return {
             "enabled": True,
             "config": {
@@ -841,6 +881,12 @@ class MiniBot:
                 await channel.stop()
             except Exception:
                 logger.exception("停止渠道 %r 失败", name)
+        close_memory = getattr(self.memory, "close", None)
+        if callable(close_memory):
+            try:
+                await asyncio.to_thread(close_memory)
+            except Exception:
+                logger.exception("关闭记忆后端失败")
         try:
             await self.runner.provider.aclose()
         except Exception:

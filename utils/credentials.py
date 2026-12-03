@@ -23,6 +23,8 @@ logger = logging.getLogger(__name__)
 ENV_API_KEY = "OPENAI_API_KEY"
 ENV_CREDENTIALS_FILE = "MINI_CREDENTIALS_FILE"
 KEYRING_SERVICE = "mini-agent"
+FEISHU_KEYRING_SERVICE = "mini-agent-feishu"
+ENV_FEISHU_SECRET = "FEISHU_APP_SECRET"
 
 _KEYRING_UNAVAILABLE = (
     "系统钥匙串不可用（keyring 未安装或后端初始化失败），无法安全保存凭据。"
@@ -143,6 +145,62 @@ def load_api_key(api_base: str) -> tuple[str | None, str]:
         if stored and stored.strip():
             return stored.strip(), "file"
     return None, ""
+
+
+def load_feishu_secret(app_id: str) -> tuple[str | None, str]:
+    """读取飞书应用 Secret：钥匙串 → 显式凭据文件 → 环境变量。
+
+    飞书 Secret 是按 app_id 隔离的，所以按 app_id 保存的钥匙串/凭据文件
+    优先于全局 ``FEISHU_APP_SECRET``，避免换应用后误用旧环境变量。
+    """
+    app_id = (app_id or "").strip()
+    if not app_id:
+        return None, ""
+
+    keyring = _keyring()
+    if keyring is not None:
+        try:
+            stored = keyring.get_password(FEISHU_KEYRING_SERVICE, app_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("读取飞书钥匙串失败: %s", exc)
+            stored = None
+        if stored and stored.strip():
+            return stored.strip(), "keyring"
+
+    file_path = os.environ.get(ENV_CREDENTIALS_FILE)
+    if file_path:
+        stored = _read_file(file_path).get(f"feishu:{app_id}")
+        if stored and stored.strip():
+            return stored.strip(), "file"
+
+    env_value = os.environ.get(ENV_FEISHU_SECRET)
+    if env_value and env_value.strip():
+        return env_value.strip(), "env"
+    return None, ""
+
+
+def save_feishu_secret(app_id: str, secret: str) -> str:
+    """保存飞书应用 Secret，返回实际存储位置（keyring / file）。"""
+    app_id = (app_id or "").strip()
+    secret = (secret or "").strip()
+    if not app_id:
+        raise CredentialsError("飞书 App ID 不能为空")
+    if not secret:
+        raise CredentialsError("飞书 App Secret 不能为空")
+
+    keyring = _keyring()
+    if keyring is not None:
+        try:
+            keyring.set_password(FEISHU_KEYRING_SERVICE, app_id, secret)
+            return "keyring"
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("写入飞书钥匙串失败: %s", exc)
+
+    file_path = os.environ.get(ENV_CREDENTIALS_FILE)
+    if file_path:
+        _write_file(file_path, f"feishu:{app_id}", secret)
+        return "file"
+    raise CredentialsError(_KEYRING_UNAVAILABLE)
 
 
 def save_api_key(api_base: str, key: str) -> str:

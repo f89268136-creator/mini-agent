@@ -197,7 +197,7 @@ finally:
 | `asyncio.Event` | CLI 退出信号、单轮回复完成信号 | `cli.py:26-29`；`__main__.py:180` |
 | `asyncio.wait_for(...)` | 给"取消息"和"排空队列"加超时；给单个子代理加执行超时 | `loop.py:163-166`、`235-240`、`250-253`；`subagent.py:258-260` |
 | `asyncio.TimeoutError` | 捕获上述超时 | `loop.py:166`、`239`、`253`；`subagent.py:265` |
-| `asyncio.gather(...)` | 并行执行同一轮里的多个 `concurrency_safe` 工具（典型是多个 `delegate`）；取消后等待任务收尾 | `runner.py:100-116`；`loop.py:227`、`245`、`256`；`__main__.py:195` |
+| `asyncio.gather(...)` | 并发执行同一安全段里的工具（相邻的多个 `concurrency_safe` 调用）；段与段之间按模型顺序串行 | `runner.py:211-236`；`loop.py:227`、`245`、`256`；`__main__.py:195` |
 | `asyncio.to_thread(...)` | 把同步阻塞函数丢进线程池 | `registry.py:93`；`cli.py:40`；`manager.py:166`、`175` |
 | `asyncio.sleep(...)` | 重试退避、出站队列轮询 | `openai_compat.py:189`、`203`；`loop.py:265` |
 | `asyncio.CancelledError` | 区分"被取消"与"业务异常" | `loop.py:175`；`cli.py:67`；`subagent.py:271` |
@@ -235,18 +235,18 @@ finally:
 
 **用到的 API**
 
-- `ContextVar`：`memory/scope.py` 保存当前对话的 `session_key`；`agent/request.py` 保存当前请求的 `RequestContext`（渠道 / 发送者 / `session_key` / 是否可后台）；
+- `ContextVar`：`memory/scope.py` 保存当前对话的 `MemoryScope`（`session_key` / `user_key` / 是否跨会话）；`agent/request.py` 保存当前请求的 `RequestContext`（渠道 / 发送者 / `session_key` / 是否可后台）；
 - `contextmanager` + token 重置：`memory_scope()` 与 `request_scope()` 在进入 / 退出时设置与恢复作用域。
 
 **解决什么问题**
 
-记忆工具（`memory_save` 等）只能操作"当前会话"，但工具签名由模型参数决定，不能也不应该让模型传入 `session_key`——否则模型可以读写任意用户的记忆。`AgentLoop` 在调用 `runner.run()` 前用 `with memory_scope(key)` 设置上下文，工具内部通过 `current_memory_scope()` 读取。
+记忆工具（`memory_save` 等）只能操作"当前会话"或"当前用户"，但工具签名由模型参数决定，不能也不应该让模型传入 `session_key` / `user_id`——否则模型可以读写任意用户的记忆。模型只能选 `scope` 枚举（`session` / `user` / `all`），`AgentLoop` 在调用 `runner.run()` 前用 `with memory_scope(key, user_key=..., cross_session=...)` 绑定上下文，工具内部通过 `current_scope()` 解析出真正的存储键。
 
 子代理工具（`delegate` / `spawn`）需要父会话的渠道与发送者才能把后台结果投递回去；这些信息同样由 `AgentLoop` 通过 `request_scope(RequestContext(...))` 绑定。模型只能传任务描述与标签，**无法指定 session_key、渠道或发送者**。
 
 **为什么 `asyncio.to_thread` 还能读到**
 
-`asyncio.to_thread` 会复制当前 `contextvars.Context` 到工作线程，因此 `runner` 把同步工具丢进线程池后，工具仍能看到正确的会话键。子代理在自己的 `asyncio.Task` 中运行，任务会复制创建时的上下文；`SubagentManager` 还会额外用 `memory_scope(session_key)` 把长期记忆绑定到父会话。
+`asyncio.to_thread` 会复制当前 `contextvars.Context` 到工作线程，因此 `runner` 把同步工具丢进线程池后，工具仍能看到正确的会话键。子代理在自己的 `asyncio.Task` 中运行，任务会复制创建时的上下文；`SubagentManager` 还会用 `memory_scope(session_key, user_key=父作用域.user_key, cross_session=父作用域.cross_session)` 把长期记忆绑定到父会话，并保留用户级作用域。
 
 **边界**
 

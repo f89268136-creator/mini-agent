@@ -63,6 +63,17 @@ def _print_metrics(metrics: dict) -> None:
         f"用例通过率     {percent(metrics['case_pass_rate'])} "
         f"({metrics['cases_passed']}/{metrics['total_cases']})"
     )
+    retrieval_keys = sorted(
+        (key for key in metrics if key.startswith("retrieval_recall@")),
+        key=lambda item: int(item.rsplit("@", 1)[1]),
+    )
+    for key in retrieval_keys:
+        k = key.rsplit("@", 1)[1]
+        print(
+            f"检索召回@{k}    {percent(metrics[key])}"
+            f"（用例全命中 {percent(metrics.get(f'retrieval_case_hit@{k}'))}，"
+            f"{metrics.get('retrieval_cases', 0)} 个用例）"
+        )
 
 
 def build_parser() -> argparse.ArgumentParser:

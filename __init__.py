@@ -12,7 +12,7 @@
     bus/            消息总线：渠道与内核解耦
     session/        会话仓库：JSONL 增量持久化 + 会话级任务清单（todo）
     memory/         长期记忆：按会话隔离的 JSONL 记忆
-    channels/       渠道：CLI / Echo / Web（内置单页前端）
+    channels/       渠道：CLI / Echo / Web / 飞书（内置单页前端）
     runtime/        进程运行时：启动预检、单实例复用
     utils/          通用工具：错误翻译、命名、URL 判定、日志、追踪、凭据
     config.py       配置模型与加载器（JSON + 环境变量 + 严格校验）
@@ -47,7 +47,14 @@ from . import providers
 from . import agent
 
 from .bus import InboundMessage, MessageBus, OutboundMessage
-from .channels import Channel, CliChannel, EchoChannel, WebChannel, build_channels
+from .channels import (
+    Channel,
+    CliChannel,
+    EchoChannel,
+    FeishuChannel,
+    WebChannel,
+    build_channels,
+)
 from .config import ConfigError, MiniConfig, load_config
 from .memory import MemoryEntry, MemoryStore, configure_memory_store
 from .session import Session, SessionManager
@@ -95,6 +102,7 @@ __all__ = [
     "Channel",
     "CliChannel",
     "EchoChannel",
+    "FeishuChannel",
     "WebChannel",
     "build_channels",
     "AgentRunner",

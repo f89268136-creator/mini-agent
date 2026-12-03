@@ -4,7 +4,7 @@
 需要在配置里显式设置 ``allow_shell=true`` 才会暴露给模型并允许执行。
 
 ``glob`` / ``grep`` 是只读检索工具，标记为 ``concurrency_safe``：同一轮里
-模型可以并发发起多次搜索，而不会互相阻塞。
+相邻的多次搜索会成段并发，遇到写文件/执行命令这类调用即形成屏障。
 """
 
 from __future__ import annotations
@@ -21,11 +21,14 @@ import re
 import signal
 import subprocess
 import tempfile
+import time
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 
 from .policy import resolve_workspace_path, shell_enabled, workspace_root
 from .registry import register_tool
+from ..checkpoint import current_checkpoint
 
 _MAX_READ_CHARS = 100_000
 _MAX_READ_LINES = 2_000
@@ -45,6 +48,11 @@ _MAX_GREP_MATCHES = 100
 _MAX_GREP_FILE_BYTES = 2_000_000
 _MAX_GREP_LINE_SEARCH = 4_000
 _MAX_GREP_LINE_DISPLAY = 300
+# glob 的扫描预算：模式再宽也必须在有限时间内返回，超出时给部分结果而不是干等。
+_GLOB_SCAN_SECONDS = 15.0
+_GLOB_MAX_SCAN_PATHS = 200_000
+# 每多一个 ** ，回溯匹配的展开量就乘一层；3 个以上基本等于指数爆炸。
+_MAX_DOUBLE_STARS = 2
 
 # 检索时跳过的目录：依赖、缓存、版本库和本机会话数据都没有检索价值，
 # 递归进去只会浪费时间并制造噪音。
@@ -62,6 +70,7 @@ _IGNORED_DIRS = frozenset(
         ".pytest_cache",
         ".ruff_cache",
         ".coverage",
+        ".mini_agent_checkpoints",
         ".idea",
         ".vscode",
         "dist",
@@ -137,6 +146,9 @@ def read_file(
 
     ``start_line`` 从 1 开始；``max_lines=0`` 表示使用默认行数（最多 5000）；
     ``line_numbers=False`` 关闭行号。单次读取仍受 10 万字符上限约束。
+
+    通读长文档代价高且会挤掉对话历史：如果文档已进入知识库，先用
+    knowledge_search 定位，再按返回的行号用 ``start_line``/``max_lines`` 读区间。
     """
     full = resolve_workspace_path(path, must_exist=True)
     if not full.is_file():
@@ -223,6 +235,9 @@ def write_file(path: str, content: str) -> str:
     if len(content) > _MAX_WRITE_CHARS:
         raise ValueError(f"单次写入不能超过 {_MAX_WRITE_CHARS} 个字符")
     full = resolve_workspace_path(path)
+    checkpoint = current_checkpoint()
+    if checkpoint is not None:
+        checkpoint.capture(full)
     full.parent.mkdir(parents=True, exist_ok=True)
     _atomic_write_text(full, content)
     return f"已写入 {len(content)} 个字符到 {path}"
@@ -238,6 +253,9 @@ def edit_file(path: str, old: str, new: str, replace_all: bool = False) -> str:
     if not old:
         raise ValueError("old 不能为空字符串")
     full = resolve_workspace_path(path, must_exist=True)
+    checkpoint = current_checkpoint()
+    if checkpoint is not None:
+        checkpoint.capture(full)
     with open(full, "r", encoding="utf-8") as handle:
         text = handle.read()
     count = text.count(old)
@@ -268,8 +286,14 @@ def _normalize_pattern(pattern: str) -> str:
     return pattern
 
 
-def _match_parts(parts: list[str], pattern_parts: list[str]) -> bool:
-    """逐段匹配 glob；``**`` 可以跨任意多层目录（含零层）。"""
+@lru_cache(maxsize=8192)
+def _match_parts(parts: tuple[str, ...], pattern_parts: tuple[str, ...]) -> bool:
+    """逐段匹配 glob；``**`` 可以跨任意多层目录（含零层）。
+
+    参数必须是元组并配合 ``lru_cache`` 使用：``**`` 的回溯会产生大量重复子问题，
+    记忆化后复杂度从指数级降到 O(路径段数 × 模式段数)。``**`` 的个数因此有
+    ``_MAX_DOUBLE_STARS`` 的硬上限。
+    """
     if not pattern_parts:
         return not parts
     head, rest = pattern_parts[0], pattern_parts[1:]
@@ -283,7 +307,7 @@ def _match_parts(parts: list[str], pattern_parts: list[str]) -> bool:
 
 
 def _match_glob(path: str, pattern: str) -> bool:
-    return _match_parts(path.split("/"), pattern.split("/"))
+    return _match_parts(tuple(path.split("/")), tuple(pattern.split("/")))
 
 
 def _inside_workspace(path: Path) -> Path | None:
@@ -313,8 +337,19 @@ def glob(pattern: str, path: str = ".", max_results: int = _MAX_GLOB_RESULTS) ->
 
     相对路径按工作区或 ``path`` 目录匹配；自动跳过 .git、node_modules、
     .venv、__pycache__ 等目录。默认最多返回 200 条。
+
+    ``**`` 最多 2 个（更多会让匹配开销指数增长）；单次扫描有预算上限
+    （15 秒 / 20 万条路径），超出时返回已找到的部分结果并提示缩小范围。
+    只需确认某个文件的内容时，命中后用 read_file 读该文件即可。
     """
     normalized = _normalize_pattern(pattern)
+    stars = normalized.count("**")
+    if stars > _MAX_DOUBLE_STARS:
+        raise ValueError(
+            f"pattern 里 ** 最多 {_MAX_DOUBLE_STARS} 个（当前 {stars} 个）；"
+            "每多一个 ** 匹配开销就乘一层，请缩小目录范围，"
+            "例如用 'src/**/*.py' 代替 '**/**/**/*.py'"
+        )
     base = resolve_workspace_path(path, must_exist=True)
     if not base.is_dir():
         raise NotADirectoryError(f"不是目录: {path}")
@@ -323,7 +358,18 @@ def glob(pattern: str, path: str = ".", max_results: int = _MAX_GLOB_RESULTS) ->
 
     results: list[str] = []
     truncated = False
+    budget_hit = False
+    scanned = 0
+    deadline = time.monotonic() + _GLOB_SCAN_SECONDS
     for candidate in _walk_files(base):
+        scanned += 1
+        # 预算检查放在最贵的 ``_inside_workspace()``（每文件一次 resolve）之前。
+        if scanned > _GLOB_MAX_SCAN_PATHS:
+            budget_hit = True
+            break
+        if scanned % 512 == 0 and time.monotonic() > deadline:
+            budget_hit = True
+            break
         if _inside_workspace(candidate) is None:
             continue
         try:
@@ -342,10 +388,20 @@ def glob(pattern: str, path: str = ".", max_results: int = _MAX_GLOB_RESULTS) ->
         results.append(rel_workspace)
 
     if not results:
+        if budget_hit:
+            return (
+                f"扫描超出预算（{_GLOB_SCAN_SECONDS:g} 秒 / {_GLOB_MAX_SCAN_PATHS} 个路径），"
+                f"未能在范围内完成匹配 {pattern!r}；请缩小 path 或使用更具体的 pattern。"
+            )
         return f"未找到匹配 {pattern!r} 的文件"
     text = "\n".join(results)
     if truncated:
         text += f"\n…（结果达到上限 {limit} 条，可缩小 pattern 范围）"
+    if budget_hit:
+        text += (
+            f"\n…（扫描触及预算上限 {_GLOB_SCAN_SECONDS:g} 秒 / {_GLOB_MAX_SCAN_PATHS} 个路径，"
+            "结果可能不完整；请缩小 path 或使用更具体的 pattern）"
+        )
     return text
 
 
@@ -374,6 +430,10 @@ def grep(
         raise ValueError(f"正则表达式语法错误: {exc}") from exc
 
     include_pattern = _normalize_pattern(include) if include.strip() else ""
+    if include_pattern.count("**") > _MAX_DOUBLE_STARS:
+        raise ValueError(
+            f"include 里 ** 最多 {_MAX_DOUBLE_STARS} 个；请缩小目录范围再检索"
+        )
     base = resolve_workspace_path(path, must_exist=True)
     limit = max(1, min(int(max_matches), _MAX_GREP_MATCHES))
     root = workspace_root()

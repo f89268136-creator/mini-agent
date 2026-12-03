@@ -21,7 +21,7 @@
 | 过载保护 | 并发回合数、队列长度、活跃会话数都有上限，打满时返回"忙"而不是无限堆积 |
 | 空转回收 | 会话空闲超过 `session_idle_timeout`（默认 900s）自动刷盘退出，缓存不无限增长 |
 
-### 2. 工具系统（25 个内置工具）
+### 2. 工具系统（26 个内置工具）
 
 | 分组 | 工具 | 默认 |
 |---|---|---|
@@ -31,12 +31,13 @@
 | 知识库 | `knowledge_ingest`、`knowledge_ingest_dir`、`knowledge_search`、`knowledge_list`、`knowledge_delete`、`knowledge_stats` | 开 |
 | 长期记忆 | `memory_save`、`memory_search`、`memory_list`、`memory_forget` | 随 `memory_enabled` |
 | 任务清单 | `todo_write`、`todo_read` | 随 `todos_enabled` |
+| 技能 | `load_skill`（按需加载 SKILL.md 正文） | 随 `skills_enabled` 且存在技能 |
 | 多智能体 | `delegate`（等待结果）、`spawn`（后台派生） | 随 `multi_agent_enabled` |
 | 网络 | `web_search`（必应）、`fetch_webpage`（正文提取） | 开 |
 
 - **策略门控**：文件工具限制在工作区内，路径穿越直接拒绝；`allow_private_urls` 控制能否访问内网地址
 - **人审**：`tool_approval=ask` 时，有副作用的工具调用先挂起等确认，超时（默认 120s）自动拒绝
-- **并发**：标记为 `concurrency_safe` 的只读工具在同一轮内并发执行，其余串行
+- **并发**：标记为 `concurrency_safe` 的只读工具在同一轮内**成段并发**（相邻的多个才并行，遇到写操作/命令即形成屏障），最多同时 8 个
 - **隔离**：同步工具丢进 `asyncio.to_thread` 执行，不阻塞事件循环；每个工具有独立超时
 
 ### 3. 上下文、记忆与检索
@@ -46,8 +47,10 @@
 | 上下文拼装 | 人设 + 运行环境 + 长期记忆 + 任务清单 + 技能目录 + 预算内历史 |
 | 双预算裁剪 | 字符硬上限（默认 32000）+ token 估算上限（默认 8000）；裁剪以"完整用户回合"为单位，最后一问永不裁掉 |
 | 自动压缩 | 历史占预算超过 `context_compact_ratio`（0.8）时折叠成摘要，保留最近 4 轮原文 |
-| 长期记忆 | 按会话隔离的 JSONL；关键词检索后按字数预算注入；模型可用 `memory_*` 主动增删查 |
+| 长期记忆 | 会话级用本地 JSONL（关键词检索）；用户级跨会话可用 Mem0（语义召回、自动抽取/合并） |
+| 跨会话记忆 | 默认开启；`memory_backend=hybrid` 时会话本地 + 用户级 Mem0，`scope="user"` 写入，最多占记忆预算四成 |
 | 记忆固化 | 规则兜底：识别"我叫 X""记住 …"这类高置信陈述自动入库，宁缺毋滥 |
+| 意图识别 | 规则优先；可选示例向量召回与 LLM JSON 兜底，意图只做提示/路由，不替代工具审批 |
 | RAG 知识库 | 语义切块（默认 500 字 / 重叠 50）+ 持久化索引 + 关键词×向量混合检索 + MMR 去冗余 |
 | 离线嵌入 | `embedding_backend=hashing` 时不联网也能检索；`openai` 走远端嵌入模型 |
 
@@ -56,7 +59,7 @@
 - `delegate`：子任务交给子代理，阻塞等结果，适合"查资料 → 汇总"这类可分解工作
 - `spawn`：后台派生，完成后把结果注入回同一会话，适合长任务不阻塞对话
 - 隔离与限流：子代理看不到父会话历史，工具集剔除 `delegate`/`spawn` 防递归；并发上限 4，单任务超时 300s
-- 技能包：`~/.mini_agent/skills/<name>/SKILL.md` 或 `<workspace>/.mini_agent_skills/<name>/SKILL.md`，按需把正文注入当轮提示词；`/skills` 可查看清单
+- 技能包：`~/.mini_agent/skills/<name>/SKILL.md` 或 `<workspace>/.mini_agent_skills/<name>/SKILL.md`；系统提示只注入名称/描述，模型按需调用 `load_skill` 加载正文（也可用 `/<技能名>` 手动触发）；`/skills` 可查看清单
 
 ### 5. 渠道与界面
 
@@ -65,6 +68,39 @@
 | `web`（默认） | `web:<session>` | 内置单页聊天前端，HTTP + SSE，含首启设置页、知识库导入 |
 | `cli` | `cli:local` | 终端交互对话 |
 | `echo` | `echo:peer:*` | 本机自测回声渠道（默认端口 8766），用于验证总线与并发 |
+| `feishu` | `feishu:<chat_id>` | 飞书（Lark）WebSocket 长连接；需要可选依赖 `lark-oapi`，文本入站/出站，群聊默认只响应 @ 机器人 |
+
+**飞书渠道接入步骤（推荐：扫码自动建应用）**
+
+1. 安装依赖：
+
+```bash
+python -m pip install "./mini_agent[feishu]"
+```
+
+（`[feishu]` 已包含 `lark-oapi` 与 `qrcode`。）
+
+2. 扫码连接飞书（会在你当前企业里自动创建一个机器人应用，Secret 存入系统钥匙串）：
+
+```bash
+mini-agent feishu-login
+```
+
+3. 之后直接启动即可，Web + 飞书一起可用：
+
+```bash
+mini-agent
+```
+
+首次启动如果检测到飞书已启用但没有凭据，也会自动进入扫码流程。
+
+扫描创建的应用如果需要卡片流式输出，请在权限管理补充 `cardkit:card:write` 并重新发布；没有该权限时流式会自动回退为普通文本消息。
+
+如果你想手工配置已有应用，也可以设置 `FEISHU_APP_ID` / `FEISHU_APP_SECRET` 环境变量，或写进配置文件（Secret 仍建议走环境变量/钥匙串）。
+
+群聊默认只在消息 @ 机器人时响应；需要响应全部群消息才设 `feishu_group_policy="open"`，只想忽略群聊设 `"off"`。
+
+飞书输出使用 CardKit 流式卡片：首个增量直接写入卡片，后续按约 0.2 秒/20 字符节流更新，最终关闭流式模式；短回答（不足 80 字）直接发最终文本，避免卡片创建开销。应用没有 CardKit 权限时会自动回退为普通文本。飞书里的有副作用工具仍按 fail-closed 拒绝（文本审批待补）。
 
 Web 界面包含：对话流式渲染、会话切换/删除、记忆与任务清单查看、知识库导入/重建索引、配置编辑与连通性测试、工具审批弹窗。
 
@@ -88,7 +124,7 @@ Web 界面包含：对话流式渲染、会话切换/删除、记忆与任务清
 ### 数据流
 
 ```
-渠道（web / cli / echo）
+渠道（web / cli / echo / feishu）
    │  InboundMessage
    ▼
 MessageBus（有界入站队列）
@@ -111,7 +147,7 @@ MessageBus（有界入站队列）
 `base.py` 用 dataclass 固定 `Message` / `ToolCall` / `LLMResponse` / `Usage`，`LLMProvider` 是唯一抽象接口。`openai_compat.py` 用 `AsyncOpenAI` 调 `chat.completions`，可直接接 OpenAI、DashScope、Ollama、vLLM 等兼容端点；`RetryingProvider` 以装饰器方式叠加指数退避（默认 3 次、基数 0.5s），把"重试策略"和"发请求"彻底分开。`embeddings.py` 提供 OpenAI 与离线 hashing 两种嵌入。
 
 **`agent/runner.py` ReAct 循环**
-发消息 → 收回复 → 有工具调用就执行并回灌 → 再发。同步工具走 `to_thread`，协程工具直接 `await`，`concurrency_safe` 工具同轮并发。每轮产出事件（增量、工具调用、工具结果、用量），渠道据此渲染进度。
+发消息 → 收回复 → 有工具调用就执行并回灌 → 再发。同步工具走 `to_thread`，协程工具直接 `await`，`concurrency_safe` 工具同轮成段并发（不能并行的调用做屏障）。每轮产出事件（增量、工具调用、工具结果、用量），渠道据此渲染进度。
 
 **`agent/loop.py` 运行时装配**
 消费总线、维护会话 worker、执行斜杠命令、触发压缩与持久化、把子代理结果注入回会话。同一会话的 SDK 直调与总线消息共用一把会话锁。
@@ -123,7 +159,10 @@ MessageBus（有界入站队列）
 JSONL 增量追加（只写水位线之后的新消息），写完 `flush + fsync`；`/reset` 或文件损坏时整文件原子重写；读取跳过损坏行。`todo.py` 是独立 JSON：`pending` / `in_progress` / `completed` 三态，同一时刻最多一项进行中，写入走临时文件 + `os.replace`。
 
 **`memory/` 长期记忆**
-本地后端按 `session_key` 分文件存 JSONL，检索用关键词打分后按 `memory_inject_chars` 预算注入；容量上限 200 条，超限淘汰最旧。`mem0` 为可选后端（本地 Qdrant + 兼容接口抽取）。`auto.py` 用保守正则兜住"身份陈述/明确要求记住"两类事实。
+`memory_backend=local` 时会话记忆按 `session_key` 分文件存 JSONL，关键词打分后按 `memory_inject_chars` 预算注入。`memory_backend=hybrid`（推荐配合跨会话）时会话仍走本地 JSONL，`user:<id>` 走 Mem0（本地 Qdrant + OpenAI 兼容抽取/嵌入），Mem0 不可用时自动回退本地。`auto.py` 用保守正则兜住"身份陈述/明确要求记住"两类事实。
+
+**`agent/intent.py` 意图识别**
+规则优先（技能名、文件操作、记忆陈述、代码排错），规则不确定时可用示例句向量匹配，仍不确定且显式开启 `intent_llm_enabled` 时才调用 LLM 输出 JSON。结果只作为 `extra_system` 提示或技能路由，低置信回退普通 chat，不替代工具审批。
 
 **`agent/tools/knowledge.py` RAG**
 按段落语义切块 → 嵌入（或 hashing）→ 落盘索引；检索时关键词与向量分数加权融合（`knowledge_lexical_weight`），再用 MMR（`knowledge_mmr_lambda`）去掉重复片段，最后取 `top_k`。支持按来源删除与重建索引。
@@ -196,15 +235,17 @@ python -m pip install -e ./mini_agent
 # 可选能力
 python -m pip install "./mini_agent[langfuse]"   # Langfuse 追踪
 python -m pip install "./mini_agent[mem0]"       # Mem0 记忆后端
+python -m pip install "./mini_agent[feishu]"     # 飞书渠道（lark-oapi）
 ```
 
 ### 三种启动方式
 
-**1）Web 界面（默认，推荐）**
+**1）Web 界面 + 已配置渠道（默认，推荐）**
 
 ```bash
-mini-agent                 # 打开 http://127.0.0.1:8767
+mini-agent                 # Web + 配置里的 feishu/echo（CLI 除外）
 python -m mini_agent       # 等价写法
+mini-agent web             # 只启动 Web，便于单独排查
 ```
 
 首次运行没有密钥时会落到设置页：填端点、模型、密钥，点"测试连接"通过后即可对话。密钥存入系统钥匙串，之后启动不再询问。
@@ -230,12 +271,13 @@ mini-agent --check         # 打印生效配置与启用工具后退出
 
 | 子命令 | 作用 |
 |---|---|
-| （无） | 预检 → 打开 Web 界面 |
+| （无） | 预检 → 启动配置中的渠道（自动包含 Web；CLI 除外） |
 | `web` | 只启动 Web 渠道 |
 | `chat` | 终端交互对话 |
 | `login` | 终端凭据向导 |
 | `doctor` | 环境诊断，不访问网络 |
 | `init` | 生成配置模板，不覆盖已有文件 |
+| `feishu-login` | 扫码创建/连接飞书应用，凭据写入系统钥匙串 |
 
 | 参数 | 作用 |
 |---|---|
@@ -281,7 +323,11 @@ mini-agent
 | `MINI_WEB_PORT` | Web 端口（默认 8767） |
 | `MINI_LOG_LEVEL` | 日志级别 |
 | `MINI_SESSIONS_DIR` / `MINI_MEMORY_DIR` / `MINI_TODOS_DIR` / `MINI_KNOWLEDGE_DIR` | 各类数据目录 |
-| `MINI_MEMORY_BACKEND` | `local` 或 `mem0` |
+| `MINI_MEMORY_BACKEND` | `local` / `mem0` / `hybrid`（hybrid=会话本地、用户级 Mem0） |
+| `MINI_MEMORY_CROSS_SESSION` / `MINI_MEMORY_USER_ID` | 跨会话记忆开关 / 用户标识（默认 `local`） |
+| `FEISHU_APP_ID` / `FEISHU_APP_SECRET` | 飞书应用 ID / 可选 Secret；推荐用 `mini-agent feishu-login` 扫码，Secret 自动进钥匙串（环境变量优先级最低） |
+| `MINI_FEISHU_DOMAIN` / `MINI_FEISHU_GROUP_POLICY` | `feishu`/`lark`；群聊策略 `mention`/`open`/`off` |
+| `MINI_FEISHU_ALLOWED_CHATS` | 只响应这些 chat_id，逗号分隔 |
 | `MINI_EMBEDDING_BACKEND` | `openai` 或 `hashing`（离线） |
 | `MINI_ALLOW_SHELL` / `MINI_ALLOW_PRIVATE_URLS` / `MINI_ALLOW_NO_API_KEY` | 安全开关 |
 | `MINI_TOOL_APPROVAL` | `ask`（默认）或 `off` |
@@ -301,6 +347,8 @@ mini-agent
   "allow_shell": false,
   "tool_approval": "ask",
   "memory_enabled": true,
+  "memory_cross_session": true,
+  "memory_user_id": "local",
   "embedding_backend": "hashing",
   "knowledge_top_k": 4
 }
@@ -319,6 +367,16 @@ mini-agent
 | `web_port` / `echo_port` | 8767 / 8766 | 端口 |
 | `retry_max_attempts` / `retry_base_delay` | 3 / 0.5 | 重试策略 |
 | `memory_max_entries` / `memory_inject_chars` | 200 / 4000 | 记忆容量与注入预算 |
+| `memory_backend` | `local` | `local` 会话本地；`mem0` 全部走 Mem0；`hybrid` 会话本地 + 用户级 Mem0（需安装 `[mem0]`） |
+| `checkpoint_enabled` / `checkpoint_dir` / `checkpoint_max_file_mb` | true / `.mini_agent_checkpoints` / 50 | 回合级文件 checkpoint：write_file/edit_file 修改前备份，回合失败时恢复；超过大小上限的文件跳过备份 |
+| `intent_enabled` / `intent_mode` / `intent_confidence_threshold` | false / `hybrid` / 0.8 | 意图识别开关、模式（rules/embedding/llm/hybrid）和置信度阈值 |
+| `intent_examples_path` / `intent_llm_enabled` | `.mini_agent_intents.json` / false | 意图示例文件；是否启用 LLM 兜底分类（默认关闭以避免每轮额外调用） |
+| `memory_cross_session` / `memory_user_id` | true / `local` | 跨会话记忆默认开启；`memory_user_id` 是用户标识（多用户部署必须由认证注入唯一值） |
+| `feishu_app_id` | 空 | 飞书应用 ID（`feishu-login` 扫码自动填写） |
+| `feishu_app_secret` | 空 | 仅环境变量/系统钥匙串；扫码登录会自动存入钥匙串，不写配置文件 |
+| `feishu_domain` / `feishu_group_policy` | `feishu` / `mention` | 飞书域；群聊 `mention`/`open`/`off` |
+| `feishu_stream` | `true` | 是否用 CardKit 流式卡片；设为 false 可像普通文本一样秒回 |
+| `feishu_max_message_chars` / `feishu_max_chunks` | 3500 / 5 | 长回复切片长度与最多条数 |
 | `tool_timeout` / `turn_timeout` | 120 / 300 | 单个工具与整轮超时 |
 
 ### 数据落盘位置
@@ -326,7 +384,8 @@ mini-agent
 | 内容 | 默认位置 |
 |---|---|
 | 会话历史 | `.mini_agent_sessions/` |
-| 长期记忆 | `.mini_agent_memory/`（mem0 用 `.mini_agent_mem0/`） |
+| 长期记忆（会话） | `.mini_agent_memory/`（`<hash>.jsonl`） |
+| 长期记忆（用户级 Mem0） | `.mini_agent_mem0/`（本地 Qdrant + history.db） |
 | 任务清单 | `.mini_agent_todos/` |
 | 知识库索引 | `.mini_agent_knowledge/` |
 | 用户级配置 / 技能 / 单实例记录 | `~/.mini_agent/` |

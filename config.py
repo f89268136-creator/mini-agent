@@ -55,6 +55,7 @@ _STR_FIELDS = {
     "sessions_dir",
     "memory_dir",
     "memory_backend",
+    "memory_user_id",
     "mem0_dir",
     "todos_dir",
     "log_level",
@@ -62,6 +63,10 @@ _STR_FIELDS = {
     "knowledge_dir",
     "embedding_backend",
     "tool_approval",
+    "feishu_app_id",
+    "feishu_app_secret",
+    "feishu_domain",
+    "feishu_group_policy",
 }
 _OPTIONAL_STR_FIELDS = {
     "api_key",
@@ -84,6 +89,7 @@ _INT_FIELDS = {
     "max_queue_size",
     "memory_max_entries",
     "memory_inject_chars",
+    "checkpoint_max_file_mb",
     "prompt_max_chars",
     "prompt_max_tokens",
     "context_keep_turns",
@@ -93,6 +99,8 @@ _INT_FIELDS = {
     "mem0_embedding_dims",
     "todo_max_items",
     "todo_inject_chars",
+    "feishu_max_message_chars",
+    "feishu_max_chunks",
 }
 _FLOAT_FIELDS = {
     "retry_base_delay",
@@ -107,12 +115,18 @@ _FLOAT_FIELDS = {
     "knowledge_mmr_lambda",
     "approval_timeout",
     "context_compact_ratio",
+    "intent_confidence_threshold",
 }
 _BOOL_FIELDS = {
     "allow_shell",
     "allow_private_urls",
     "allow_no_api_key",
     "memory_enabled",
+    "memory_cross_session",
+    "checkpoint_enabled",
+    "intent_enabled",
+    "intent_llm_enabled",
+    "feishu_stream",
     "todos_enabled",
     "skills_enabled",
     "stream",
@@ -158,6 +172,20 @@ class MiniConfig:
     mem0_embedding_dims: int = 1536
     memory_max_entries: int = 200
     memory_inject_chars: int = 4_000
+    # 跨会话记忆：默认开启；单用户本机使用 memory_user_id=local。
+    # 多用户部署必须由渠道/认证注入唯一 user_id，否则会话会共享用户级记忆。
+    memory_cross_session: bool = True
+    memory_user_id: str = "local"
+    # 回合级文件 checkpoint：write_file/edit_file 修改前备份，失败回滚。
+    checkpoint_enabled: bool = True
+    checkpoint_dir: str = ".mini_agent_checkpoints"
+    checkpoint_max_file_mb: int = 50
+    # 意图识别：规则优先；embedding/LLM 作为可选兜底。
+    intent_enabled: bool = False
+    intent_mode: str = "hybrid"  # rules / embedding / llm / hybrid
+    intent_confidence_threshold: float = 0.8
+    intent_examples_path: str = ".mini_agent_intents.json"
+    intent_llm_enabled: bool = False
     prompt_max_chars: int = 32_000
     # 估算 token 预算：0 表示只按字符裁剪；超过 ratio 阈值时触发自动压缩。
     prompt_max_tokens: int = 8_000
@@ -177,6 +205,15 @@ class MiniConfig:
     subagent_timeout: float = 300.0
     subagent_max_result_chars: int = 8_000
     channels: list[str] = field(default_factory=lambda: ["cli"])
+    # 飞书（Lark）长连接渠道；app_secret 建议用 FEISHU_APP_SECRET 环境变量。
+    feishu_app_id: str = ""
+    feishu_app_secret: str = ""
+    feishu_domain: str = "feishu"
+    feishu_group_policy: str = "mention"
+    feishu_stream: bool = True
+    feishu_allowed_chats: list[str] = field(default_factory=list)
+    feishu_max_message_chars: int = 3_500
+    feishu_max_chunks: int = 5
     echo_port: int = 8766
     # Web 前端只监听 127.0.0.1；对外暴露请在前置反向代理上做认证与 TLS。
     web_port: int = 8767
@@ -243,6 +280,10 @@ class MiniConfig:
             not isinstance(item, str) for item in self.channels
         ):
             raise ConfigError("channels 必须是字符串数组，例如 [\"cli\", \"echo\"]")
+        if not isinstance(self.feishu_allowed_chats, list) or any(
+            not isinstance(item, str) for item in self.feishu_allowed_chats
+        ):
+            raise ConfigError("feishu_allowed_chats 必须是字符串数组")
 
     def _normalize(self) -> None:
         self.model = _clean(self.model)
@@ -250,6 +291,7 @@ class MiniConfig:
         self.sessions_dir = self.sessions_dir.strip()
         self.memory_dir = self.memory_dir.strip()
         self.memory_backend = self.memory_backend.strip().lower()
+        self.memory_user_id = _clean(self.memory_user_id)
         self.mem0_dir = self.mem0_dir.strip()
         self.todos_dir = self.todos_dir.strip()
         self.knowledge_dir = self.knowledge_dir.strip()
@@ -266,6 +308,15 @@ class MiniConfig:
         if self.langfuse_base_url is not None:
             self.langfuse_base_url = self.langfuse_base_url.strip().rstrip("/") or None
         self.channels = list(dict.fromkeys(item.strip() for item in self.channels if item.strip()))
+        self.feishu_app_id = self.feishu_app_id.strip()
+        self.feishu_app_secret = self.feishu_app_secret.strip()
+        self.feishu_domain = self.feishu_domain.strip().lower()
+        self.feishu_group_policy = self.feishu_group_policy.strip().lower()
+        self.feishu_allowed_chats = list(
+            dict.fromkeys(
+                item.strip() for item in self.feishu_allowed_chats if item.strip()
+            )
+        )
         self.retry_base_delay = float(self.retry_base_delay)
         self.timeout = float(self.timeout)
         self.turn_timeout = float(self.turn_timeout)
@@ -293,9 +344,9 @@ class MiniConfig:
             raise ConfigError("sessions_dir 不能为空")
         if not self.memory_dir:
             raise ConfigError("memory_dir 不能为空")
-        if self.memory_backend not in ("local", "mem0"):
+        if self.memory_backend not in ("local", "mem0", "hybrid"):
             raise ConfigError(
-                f"memory_backend 必须是 local 或 mem0，当前为 {self.memory_backend!r}"
+                f"memory_backend 必须是 local / mem0 / hybrid，当前为 {self.memory_backend!r}"
             )
         if not self.mem0_dir:
             raise ConfigError("mem0_dir 不能为空")
@@ -303,6 +354,19 @@ class MiniConfig:
             raise ConfigError("todos_dir 不能为空")
         if not self.knowledge_dir:
             raise ConfigError("knowledge_dir 不能为空")
+        if self.feishu_domain not in ("feishu", "lark"):
+            raise ConfigError(
+                f"feishu_domain 必须是 feishu 或 lark，当前为 {self.feishu_domain!r}"
+            )
+        if self.feishu_group_policy not in ("mention", "open", "off"):
+            raise ConfigError(
+                "feishu_group_policy 必须是 mention / open / off，"
+                f"当前为 {self.feishu_group_policy!r}"
+            )
+        if not 200 <= self.feishu_max_message_chars <= 10_000:
+            raise ConfigError("feishu_max_message_chars 必须在 200..10000 之间")
+        if not 1 <= self.feishu_max_chunks <= 20:
+            raise ConfigError("feishu_max_chunks 必须在 1..20 之间")
         if self.embedding_backend not in ("openai", "hashing"):
             raise ConfigError(
                 f"embedding_backend 必须是 openai 或 hashing，当前为 {self.embedding_backend!r}"
@@ -340,6 +404,18 @@ class MiniConfig:
             raise ConfigError("memory_max_entries 必须在 1..100000 之间")
         if not 0 <= self.memory_inject_chars <= 1_000_000:
             raise ConfigError("memory_inject_chars 必须在 0..1000000 之间（0 表示不注入）")
+        if not self.memory_user_id:
+            raise ConfigError("memory_user_id 不能为空")
+        if len(self.memory_user_id) > 128:
+            raise ConfigError("memory_user_id 不能超过 128 个字符")
+        if not 1 <= self.checkpoint_max_file_mb <= 4096:
+            raise ConfigError("checkpoint_max_file_mb 必须在 1..4096 之间")
+        if self.intent_mode not in ("rules", "embedding", "llm", "hybrid"):
+            raise ConfigError(
+                "intent_mode 必须是 rules / embedding / llm / hybrid"
+            )
+        if not 0.0 <= self.intent_confidence_threshold <= 1.0:
+            raise ConfigError("intent_confidence_threshold 必须在 0..1 之间")
         if not 1 <= self.todo_max_items <= 500:
             raise ConfigError("todo_max_items 必须在 1..500 之间")
         if not 0 <= self.todo_inject_chars <= 1_000_000:
@@ -455,6 +531,8 @@ class MiniConfig:
         data = {item.name: getattr(self, item.name) for item in fields(self)}
         if data.get("api_key"):
             data["api_key"] = "***"
+        if data.get("feishu_app_secret"):
+            data["feishu_app_secret"] = "***"
         return data
 
 
@@ -479,6 +557,11 @@ def _warn_secret_hygiene(path: str, data: dict[str, Any]) -> None:
         logger.warning(
             "配置文件 %s 中包含 api_key，建议改用系统钥匙串（mini-agent login）"
             "或环境变量 OPENAI_API_KEY",
+            path,
+        )
+    if data.get("feishu_app_secret"):
+        logger.warning(
+            "配置文件 %s 中包含 feishu_app_secret，建议改用环境变量 FEISHU_APP_SECRET",
             path,
         )
     if os.name == "nt":
@@ -605,6 +688,10 @@ def load_config_report(path: str | None = None) -> ConfigReport:
 
     try:
         _apply_env(cfg)
+        if cfg.feishu_app_id and not cfg.feishu_app_secret:
+            secret, _ = credentials.load_feishu_secret(cfg.feishu_app_id)
+            if secret:
+                cfg.feishu_app_secret = secret
         cfg.validate()
     except ConfigError as exc:
         source = "、".join(paths) or "<默认值>"
@@ -661,7 +748,7 @@ def config_diff(config: MiniConfig) -> dict[str, Any]:
     defaults = MiniConfig()
     data: dict[str, Any] = {}
     for item in fields(MiniConfig):
-        if item.name in ("api_key", "credential_source"):
+        if item.name in ("api_key", "feishu_app_secret", "credential_source"):
             continue
         value = getattr(config, item.name)
         if value != getattr(defaults, item.name):
@@ -729,12 +816,20 @@ def _apply_env(cfg: MiniConfig) -> None:
         "MINI_SESSIONS_DIR": "sessions_dir",
         "MINI_MEMORY_DIR": "memory_dir",
         "MINI_MEMORY_BACKEND": "memory_backend",
+        "MINI_MEMORY_USER_ID": "memory_user_id",
         "MINI_MEM0_DIR": "mem0_dir",
+        "MINI_CHECKPOINT_DIR": "checkpoint_dir",
+        "MINI_INTENT_EXAMPLES": "intent_examples_path",
+        "MINI_INTENT_MODE": "intent_mode",
         "MINI_TODOS_DIR": "todos_dir",
         "MINI_KNOWLEDGE_DIR": "knowledge_dir",
         "MINI_LOG_LEVEL": "log_level",
         "MINI_WORKSPACE": "workspace",
         "MINI_TOOL_APPROVAL": "tool_approval",
+        "FEISHU_APP_ID": "feishu_app_id",
+        "MINI_FEISHU_DOMAIN": "feishu_domain",
+        "MINI_FEISHU_GROUP_POLICY": "feishu_group_policy",
+        "MINI_FEISHU_STREAM": "feishu_stream",
     }
     for env_name, field_name in str_vars.items():
         value = os.environ.get(env_name)
@@ -765,11 +860,21 @@ def _apply_env(cfg: MiniConfig) -> None:
     if raw_channels is not None:
         cfg.channels = [item.strip() for item in raw_channels.split(",") if item.strip()]
 
+    raw_feishu_chats = os.environ.get("MINI_FEISHU_ALLOWED_CHATS")
+    if raw_feishu_chats is not None:
+        cfg.feishu_allowed_chats = [
+            item.strip() for item in raw_feishu_chats.split(",") if item.strip()
+        ]
+
     bool_vars = {
         "MINI_ALLOW_SHELL": "allow_shell",
         "MINI_ALLOW_PRIVATE_URLS": "allow_private_urls",
         "MINI_ALLOW_NO_API_KEY": "allow_no_api_key",
         "MINI_MEMORY_ENABLED": "memory_enabled",
+        "MINI_MEMORY_CROSS_SESSION": "memory_cross_session",
+        "MINI_CHECKPOINT_ENABLED": "checkpoint_enabled",
+        "MINI_INTENT_ENABLED": "intent_enabled",
+        "MINI_INTENT_LLM_ENABLED": "intent_llm_enabled",
         "MINI_TODOS_ENABLED": "todos_enabled",
         "MINI_SKILLS_ENABLED": "skills_enabled",
         "MINI_STREAM": "stream",
@@ -796,6 +901,8 @@ def _apply_env(cfg: MiniConfig) -> None:
         "MINI_MAX_CONCURRENT_TURNS": "max_concurrent_turns",
         "MINI_MAX_QUEUE_SIZE": "max_queue_size",
         "MINI_MEMORY_MAX_ENTRIES": "memory_max_entries",
+        "MINI_CHECKPOINT_MAX_FILE_MB": "checkpoint_max_file_mb",
+        "MINI_INTENT_CONFIDENCE_THRESHOLD": "intent_confidence_threshold",
         "MINI_MEM0_EMBEDDING_DIMS": "mem0_embedding_dims",
         "MINI_MEMORY_INJECT_CHARS": "memory_inject_chars",
         "MINI_PROMPT_MAX_CHARS": "prompt_max_chars",
@@ -806,6 +913,8 @@ def _apply_env(cfg: MiniConfig) -> None:
         "MINI_TODO_INJECT_CHARS": "todo_inject_chars",
         "MINI_MAX_CONCURRENT_SUBAGENTS": "max_concurrent_subagents",
         "MINI_SUBAGENT_MAX_RESULT_CHARS": "subagent_max_result_chars",
+        "MINI_FEISHU_MAX_MESSAGE_CHARS": "feishu_max_message_chars",
+        "MINI_FEISHU_MAX_CHUNKS": "feishu_max_chunks",
     }
     for env_name, field_name in int_vars.items():
         _set_number(cfg, env_name, field_name, os.environ.get(env_name), int)

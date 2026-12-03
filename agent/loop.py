@@ -36,10 +36,12 @@ from ..utils.tracing import (
     turn_span,
 )
 from .commands import CommandContext, CommandRegistry
+from .checkpoint import TurnCheckpoint, reset_checkpoint, set_checkpoint
 from .context import ContextBuilder, split_user_turns
+from .intent import IntentDecision, IntentRouter
 from .request import ApprovalCallback, RequestContext, request_scope
 from .runner import AgentRunner, EventCallback
-from .skills import Skill, SkillRegistry
+from .skills import Skill, SkillRegistry, configure_skill_registry
 from .subagent import SubagentManager, SubagentResult, configure_subagent_manager
 from .token_budget import estimate_messages_tokens
 from .tools.knowledge import citation_payload, citation_scope
@@ -135,6 +137,12 @@ class AgentLoop:
         context_summary_max_chars: int = 2_000,
         commands: CommandRegistry | None = None,
         skills: SkillRegistry | None = None,
+        memory_cross_session: bool = True,
+        memory_user_id: str = "local",
+        checkpoint_enabled: bool = True,
+        checkpoint_dir: str = ".mini_agent_checkpoints",
+        checkpoint_max_file_mb: int = 50,
+        intent_router: IntentRouter | None = None,
     ):
         if session_idle_timeout < 0:
             raise ValueError("session_idle_timeout 必须 >= 0")
@@ -158,6 +166,9 @@ class AgentLoop:
             raise ValueError("context_keep_turns 必须 >= 1")
         if context_summary_max_chars < 200:
             raise ValueError("context_summary_max_chars 必须 >= 200")
+        memory_user_id = memory_user_id.strip()
+        if memory_cross_session and not memory_user_id:
+            raise ValueError("memory_user_id 不能为空（memory_cross_session=true）")
         self.bus = bus
         self.runner = runner
         self.sessions = sessions
@@ -186,6 +197,17 @@ class AgentLoop:
         # 内置命令与外部注册命令共用同一张表；技能名则作为 "隐形命令" 走模型回合。
         self.commands = commands or CommandRegistry()
         self.skills = skills
+        # 跨会话记忆的 owner 与开关；记忆工具只能选作用域，不能指定 owner。
+        self.memory_cross_session = bool(memory_cross_session)
+        self.memory_user_id = memory_user_id
+        if checkpoint_max_file_mb < 1:
+            raise ValueError("checkpoint_max_file_mb 必须 >= 1")
+        self.checkpoint_enabled = bool(checkpoint_enabled)
+        self.checkpoint_dir = checkpoint_dir or ".mini_agent_checkpoints"
+        self.checkpoint_max_file_mb = int(checkpoint_max_file_mb)
+        self.intent_router = intent_router
+        # load_skill 工具通过进程级注册表按名读正文；一次进程只应装配一套技能目录。
+        configure_skill_registry(skills)
         self._register_builtin_commands()
         # 工具通过进程级管理器访问子代理；一次进程只应运行一套装配。
         configure_subagent_manager(subagents)
@@ -455,12 +477,48 @@ class AgentLoop:
                 ),
             )
 
+        intent_decision: IntentDecision | None = None
+        if self.intent_router is not None and not command.startswith("/"):
+            try:
+                intent_decision = await self.intent_router.recognize(command)
+            except Exception:
+                logger.warning("意图识别失败，按普通聊天处理", exc_info=True)
+            if intent_decision is not None:
+                if intent_decision.route == "clarify":
+                    return OutboundMessage(
+                        channel=channel,
+                        to=sender,
+                        text=intent_decision.prompt_hint
+                        or "我还不能确定你的意图，请再具体说明一下。",
+                    )
+                if intent_decision.route == "skill":
+                    skill_name = intent_decision.slots.get("skill", "")
+                    skill = self.skills.get(skill_name) if self.skills else None
+                    if skill is not None:
+                        extra_system = self._render_skill_system(skill)
+                elif intent_decision.prompt_hint:
+                    extra_system = (
+                        f"{extra_system}\n\n{intent_decision.prompt_hint}"
+                    ).strip()
+
         session = self.sessions.get_or_create(key)
         # 先压缩更早的回合，再把本轮用户消息加入历史，避免把当前问题摘要掉。
         await self._maybe_compact(session, key)
         baseline = len(session.messages)
         session.add_message(Message(role="user", content=text))
         tool_events: list[dict] = []
+        checkpoint: TurnCheckpoint | None = None
+        checkpoint_token = None
+        if self.checkpoint_enabled:
+            try:
+                checkpoint = TurnCheckpoint(
+                    self.checkpoint_dir,
+                    key,
+                    max_file_mb=self.checkpoint_max_file_mb,
+                )
+                checkpoint_token = set_checkpoint(checkpoint)
+            except Exception:
+                logger.exception("创建回合 checkpoint 失败，本轮不启用文件回滚")
         try:
             history = list(session.get_history(self.sessions.history_limit))
 
@@ -488,6 +546,7 @@ class AgentLoop:
                 session_key=key,
                 background_ready=self._running and channel in self.channels,
                 approval=approval_callback,
+                intent=intent_decision,
             )
             emitted = False
             usage = Usage()
@@ -511,7 +570,11 @@ class AgentLoop:
             ) as span:
                 with (
                     request_scope(request_context),
-                    memory_scope(key),
+                    memory_scope(
+                        key,
+                        user_key=self.memory_user_id,
+                        cross_session=self.memory_cross_session,
+                    ),
                     citation_scope() as citation_hits,
                 ):
                     prompt = (
@@ -596,6 +659,11 @@ class AgentLoop:
         except BaseException:
             # 回合失败（模型报错、超时、取消）时不把这条 user 消息留在历史里，
             # 否则下一轮会出现"用户连说两句却没有回答"的伪上下文。
+            if checkpoint is not None:
+                try:
+                    await asyncio.to_thread(checkpoint.rollback)
+                except Exception:
+                    logger.exception("回滚回合 checkpoint 失败")
             del session.messages[baseline:]
             # 已经成功执行的副作用工具无法随历史回滚；记下来，重试前必须提醒
             # 用户，避免"重试一次就再写一遍文件 / 再执行一遍命令"。
@@ -613,6 +681,15 @@ class AgentLoop:
             else:
                 self._failed_side_effects.pop(key, None)
             raise
+        finally:
+            if checkpoint_token is not None:
+                reset_checkpoint(checkpoint_token)
+
+        if checkpoint is not None:
+            try:
+                await asyncio.to_thread(checkpoint.commit)
+            except Exception:
+                logger.exception("提交回合 checkpoint 失败")
 
         self._failed_side_effects.pop(key, None)
 
@@ -679,7 +756,7 @@ class AgentLoop:
             (
                 "memory",
                 self._cmd_memory,
-                "查看当前会话的长期记忆；/memory clear 清空",
+                "查看会话/用户级长期记忆；/memory clear [session|user|all]",
                 "/memory",
                 (),
             ),
@@ -795,7 +872,10 @@ class AgentLoop:
             lines.append(
                 f"  - {skill.name}（{skill.source_label}）：{skill.description}"
             )
-        lines.append("用 /<技能名> [补充要求] 调用；/skills reload 可重新扫描。")
+        lines.append(
+            "用 /<技能名> [补充要求] 手动调用；模型也会在需要时调用 "
+            "load_skill(name) 加载正文；/skills reload 可重新扫描。"
+        )
         return "\n".join(lines)
 
     def _resolve_skill_command(
@@ -1020,9 +1100,14 @@ class AgentLoop:
         store = get_memory_store()
         if store is None or not store.enabled:
             return
+        # 身份、偏好、明确要求"记住"的事实默认提升到用户级（跨会话）；
+        # 未开启跨会话记忆时仍写当前会话，行为与旧版一致。
+        target = (
+            f"user:{self.memory_user_id}" if self.memory_cross_session else key
+        )
         for fact in extract_memory_facts(text):
             try:
-                await asyncio.to_thread(store.add, key, fact)
+                await asyncio.to_thread(store.add, target, fact)
             except (ValueError, RuntimeError, OSError) as exc:
                 logger.warning("自动记忆固化失败：%s", exc)
                 return
@@ -1051,28 +1136,86 @@ class AgentLoop:
         return await asyncio.to_thread(store.render, key)
 
     async def _memory_command(self, key: str, command: str) -> str:
-        """``/memory`` 与 ``/memory clear``：只操作当前会话的长期记忆。"""
+        """``/memory`` 与 ``/memory clear [scope]``：查看/清理会话或用户级记忆。"""
         store = get_memory_store()
         if store is None:
             return "长期记忆未配置（只有 MiniBot 会装配长期记忆）。"
         if not store.enabled:
             return "长期记忆已禁用（memory_enabled=false）。"
 
-        argument = command[len("/memory") :].strip()
-        if argument:
-            if argument not in ("clear", "reset"):
-                return "用法：/memory 查看；/memory clear 清空当前会话的长期记忆。"
-            count = await asyncio.to_thread(store.clear, key)
-            return f"（已清空当前会话的 {count} 条长期记忆）"
+        user_key = (
+            f"user:{self.memory_user_id}" if self.memory_cross_session else None
+        )
+        scopes = [("会话", key)]
+        if user_key is not None:
+            scopes.append(("用户", user_key))
 
-        entries = await asyncio.to_thread(store.entries, key)
-        if not entries:
-            return "当前会话还没有长期记忆。模型在对话中调用 memory_save 后会自动出现在这里。"
-        shown = list(reversed(entries))[:10]
-        lines = [f"长期记忆（共 {len(entries)} 条，显示最近 {len(shown)} 条）："]
-        lines.extend(f"  [{entry.id}] {entry.created_at[:10]} {entry.text}" for entry in shown)
-        lines.append("更早的条目可由模型用 memory_search 检索；清空用 /memory clear。")
-        return "\n".join(lines)
+        argument = command[len("/memory") :].strip()
+        parts = argument.split()
+        action = parts[0].lower() if parts else ""
+        target = parts[1].lower() if len(parts) > 1 else ""
+        if len(parts) > 2:
+            return self._memory_usage()
+        # 允许把 /memory user 当作"只看用户级"的简写。
+        if action in ("session", "user", "all") and not target:
+            action, target = "", action
+
+        if action in ("", "show", "list"):
+            if target in ("", "all"):
+                selected = scopes
+            elif target == "user" and user_key is not None:
+                selected = [("用户", user_key)]
+            elif target == "session":
+                selected = [("会话", key)]
+            else:
+                return self._memory_usage()
+            lines: list[str] = []
+            for label, scope_key in selected:
+                entries = await asyncio.to_thread(store.entries, scope_key)
+                if not entries:
+                    lines.append(f"{label}长期记忆：暂无。")
+                    continue
+                shown = list(reversed(entries))[:10]
+                lines.append(
+                    f"{label}长期记忆（共 {len(entries)} 条，"
+                    f"显示最近 {len(shown)} 条）："
+                )
+                lines.extend(
+                    f"  [{entry.id}] {entry.created_at[:10]} {entry.text}"
+                    for entry in shown
+                )
+            lines.append(
+                "模型可用 memory_search 检索更早条目；"
+                "清空用 /memory clear [session|user|all]。"
+            )
+            return "\n".join(lines)
+
+        if action in ("clear", "reset"):
+            scope = target or "session"
+            if scope == "session":
+                count = await asyncio.to_thread(store.clear, key)
+                return f"（已清空当前会话的 {count} 条长期记忆）"
+            if scope == "user":
+                if user_key is None:
+                    return "跨会话记忆未启用（memory_cross_session=false）。"
+                count = await asyncio.to_thread(store.clear, user_key)
+                return f"（已清空用户级长期记忆 {count} 条）"
+            if scope == "all":
+                count = await asyncio.to_thread(store.clear, key)
+                if user_key is not None:
+                    count += await asyncio.to_thread(store.clear, user_key)
+                return f"（已清空 {count} 条长期记忆）"
+            return self._memory_usage()
+
+        return self._memory_usage()
+
+    @staticmethod
+    def _memory_usage() -> str:
+        return (
+            "用法：/memory [session|user|all] 查看；"
+            "/memory clear [session|user|all] 清空。"
+            "用户级记忆需要 memory_cross_session=true。"
+        )
 
     # ------------------------------------------------------------------
     # 子代理结果注入

@@ -57,7 +57,7 @@ class Tool:
     available: Callable[[], bool] | None = None
     # 协程工具（如 delegate / spawn）必须在事件循环里 await，不能丢进线程池。
     is_async: bool = False
-    # 多个此类工具出现在同一轮时，runner 会并发执行而不是逐个等待。
+    # 同一轮中相邻的此类调用会成段并发；不能并行的调用作为屏障。
     concurrency_safe: bool = False
     # 有副作用的工具（写文件、执行命令、删除知识库来源）：执行前需要用户确认。
     requires_approval: bool = False
@@ -189,7 +189,7 @@ def register_tool(
         def calculate(expression: str) -> str: ...
 
     ``async def`` 工具会被自动识别，由 runner 在事件循环里 await；
-    ``concurrency_safe=True`` 表示同一轮的多个此类调用可以并发执行；
+    ``concurrency_safe=True`` 表示同一轮中相邻的此类调用可以并发执行；
     ``parameters`` 用于覆盖自动生成的 schema（数组、嵌套对象等复杂参数）。
     """
 

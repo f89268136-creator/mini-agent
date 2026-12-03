@@ -5,10 +5,11 @@
     knowledge.py  RAG：语义切块 + 持久化索引 + 混合检索（ingest/search/list/delete/stats）
     memory.py     长期记忆：memory_save / search / list / forget
     todo.py       任务清单：todo_write / todo_read
+    skills.py     技能：load_skill（按需加载 SKILL.md 正文）
     multi_agent.py 多智能体：delegate（同步等待）/ spawn（后台派生）
     web.py        网络：web_search（必应）+ fetch_webpage（正文抓取）
 
-导入本包 = 导入下面 6 个功能模块：其中的函数在导入时被 @register_tool
+导入本包 = 导入下面 7 个功能模块：其中的函数在导入时被 @register_tool
 注册进 REGISTRY，模型因此能看到全部工具。
 """
 
@@ -34,6 +35,7 @@ from . import builtin  # noqa: F401
 from . import knowledge  # noqa: F401
 from . import memory  # noqa: F401
 from . import todo  # noqa: F401
+from . import skills  # noqa: F401
 from . import multi_agent  # noqa: F401
 from . import web  # noqa: F401
 from .knowledge import (

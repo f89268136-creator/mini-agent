@@ -29,6 +29,7 @@ from mini_agent.evals import (
     load_cases,
     match_answer,
     score_citations,
+    score_retrieval,
     tool_events_summary,
 )
 from mini_agent.evals.__main__ import _select
@@ -227,6 +228,49 @@ class CitationTests(unittest.TestCase):
         self.assertEqual(score_citations([], Expectations()), (None, None, None, 0, 0))
 
 
+class RetrievalScoreTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.expect = Expectations(
+            citations=(
+                CitationExpectation(source="docs/deploy.md", contains="10%"),
+                CitationExpectation(source="notes/ops.md"),
+            )
+        )
+
+    def test_k_slicing_and_micro_counts(self) -> None:
+        payload = [
+            {"source": "docs/deploy.md", "snippet": "先放量 10% 的流量"},
+            {"source": "other.md", "snippet": "无关内容"},
+            {"source": "notes/ops.md", "snippet": "备份时间"},
+        ]
+        scored = score_retrieval(payload, self.expect, ks=(1, 3))
+        self.assertEqual(
+            scored["1"], {"matched": 1, "recall": 0.5, "full_hit": False}
+        )
+        self.assertEqual(
+            scored["3"], {"matched": 2, "recall": 1.0, "full_hit": True}
+        )
+
+    def test_empty_payload_zeroes_recall(self) -> None:
+        scored = score_retrieval([], self.expect)
+        self.assertEqual(scored["1"]["matched"], 0)
+        self.assertEqual(scored["1"]["recall"], 0.0)
+        self.assertFalse(scored["1"]["full_hit"])
+
+    def test_no_citation_expectations_returns_empty(self) -> None:
+        self.assertEqual(score_retrieval([{"source": "a"}], Expectations()), {})
+
+    def test_contains_rule_is_applied(self) -> None:
+        payload = [
+            {"source": "docs/deploy.md", "snippet": "没有百分比"},
+            {"source": "notes/ops.md", "snippet": "备份时间"},
+        ]
+        scored = score_retrieval(payload, self.expect)
+        # deploy.md 的 contains 不满足，只有 ops.md 命中。
+        self.assertEqual(scored["5"]["matched"], 1)
+        self.assertFalse(scored["5"]["full_hit"])
+
+
 class ToolMetricTests(unittest.TestCase):
     def test_summary_counts_success_and_denial(self) -> None:
         events = [
@@ -334,6 +378,42 @@ class AggregateTests(unittest.TestCase):
         grouped = aggregate_by_category(results, 8000)
         self.assertEqual(grouped["qa"]["answer_accuracy"], 1.0)
         self.assertEqual(grouped["rag"]["answer_accuracy"], 0.0)
+
+    def test_retrieval_metrics_aggregate(self) -> None:
+        results = [
+            self._result(
+                case_id="a",
+                category="rag",
+                citation_expected=2,
+                retrieval={
+                    "1": {"matched": 1, "recall": 0.5, "full_hit": False},
+                    "3": {"matched": 2, "recall": 1.0, "full_hit": True},
+                },
+            ),
+            self._result(
+                case_id="b",
+                category="rag",
+                citation_expected=1,
+                retrieval={
+                    "1": {"matched": 1, "recall": 1.0, "full_hit": True},
+                    "3": {"matched": 1, "recall": 1.0, "full_hit": True},
+                },
+            ),
+            self._result(case_id="c"),
+        ]
+        metrics = aggregate(results, 8000)
+        self.assertEqual(metrics["retrieval_cases"], 2)
+        # 微平均（引用级）：(1+1)/(2+1)
+        self.assertEqual(metrics["retrieval_recall@1"], round(2 / 3, 4))
+        self.assertEqual(metrics["retrieval_recall@3"], 1.0)
+        # 宏平均（用例级，全部期望命中才算）
+        self.assertEqual(metrics["retrieval_case_hit@1"], 0.5)
+        self.assertEqual(metrics["retrieval_case_hit@3"], 1.0)
+
+    def test_no_retrieval_data_yields_zero_cases(self) -> None:
+        metrics = aggregate([self._result()], 8000)
+        self.assertEqual(metrics["retrieval_cases"], 0)
+        self.assertFalse(any(key.startswith("retrieval_recall@") for key in metrics))
 
     def test_by_tag_counts_multi_tag_cases_in_each_group(self) -> None:
         results = [
@@ -537,8 +617,70 @@ class RunCaseTests(unittest.TestCase):
         self.assertTrue(result.compacted)
         self.assertTrue(result.compacted_ok)
         self.assertFalse(result.overflow)
-        self.assertEqual(provider.summary_calls, 1)
+        # 压缩至少发生一次；工具 Schema 开销变大后允许触发"再压一次"路径
+        # （loop.py 中 prompt 仍超预算时的二次压缩），因此不按精确次数断言。
+        self.assertGreaterEqual(provider.summary_calls, 1)
         self.assertEqual(len(result.prompt_tokens), 1)
+
+    def test_rag_case_records_retrieval_recall(self) -> None:
+        case = parse_case(
+            _raw_case(
+                id="rag-e2e",
+                category="rag",
+                question="星火计划的召回率目标是多少？",
+                setup={
+                    "knowledge": [
+                        {
+                            "source": "docs/xinghuo.md",
+                            "text": "星火计划的检索评测要求 recall 指标达到 95% 以上。",
+                        },
+                        {
+                            "source": "docs/other.md",
+                            "text": "仓库迁移备忘，与召回率评测完全无关。",
+                        },
+                    ]
+                },
+                expect={
+                    "answer_all": ["95"],
+                    "citations": [{"source": "docs/xinghuo.md", "contains": "95"}],
+                },
+            )
+        )
+        config = MiniConfig(
+            api_key="offline-test",
+            api_base="https://example.invalid/v1",
+        )
+        with mock.patch(
+            "mini_agent.sdk.build_provider",
+            lambda _config: _StaticProvider("星火计划的目标是 95%。"),
+        ):
+            result = asyncio.run(run_case(case, config, EvalOptions(timeout=30)))
+        self.assertEqual(result.error, "")
+        self.assertEqual(set(result.retrieval), {"1", "3", "5"})
+        for entry in result.retrieval.values():
+            self.assertTrue(entry["full_hit"])
+            self.assertEqual(entry["recall"], 1.0)
+            self.assertEqual(entry["matched"], 1)
+
+    def test_qa_case_without_knowledge_skips_retrieval(self) -> None:
+        case = parse_case(
+            _raw_case(
+                id="qa-nokb",
+                question="请回答 TEST-OK",
+                expect={"answer_all": ["test-ok"]},
+            )
+        )
+        config = MiniConfig(
+            api_key="offline-test",
+            api_base="https://example.invalid/v1",
+        )
+        with mock.patch(
+            "mini_agent.sdk.build_provider",
+            lambda _config: _StaticProvider("TEST-OK"),
+        ):
+            result = asyncio.run(run_case(case, config, EvalOptions(timeout=30)))
+        self.assertEqual(result.error, "")
+        self.assertEqual(result.retrieval, {})
 
     def test_provider_transient_failure_recovers_through_retry(self) -> None:
         case = parse_case(
@@ -624,6 +766,7 @@ class ReportTests(unittest.TestCase):
                 answer_ok=False,
                 citation_ok=True,
                 citation_expected=1,
+                retrieval={"1": {"matched": 1, "recall": 1.0, "full_hit": True}},
                 ok=False,
             ),
         ]
@@ -640,6 +783,7 @@ class ReportTests(unittest.TestCase):
         self.assertIn("回答正确率", markdown)
         self.assertIn("rag-001", markdown)
         self.assertIn("引用准确率", markdown)
+        self.assertIn("检索 Recall@K", markdown)
         with tempfile.TemporaryDirectory() as temp:
             json_path, markdown_path = write_report(report, Path(temp))
             self.assertTrue(json_path.is_file())

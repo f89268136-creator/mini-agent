@@ -9,8 +9,8 @@
 与旧版（同步）相比的三处升级：
     - provider.chat 是 async 的，这里用 await 调用，不阻塞事件循环；
     - 普通工具仍是同步函数，用 asyncio.to_thread 扔进线程池执行；
-    - 协程工具（如 delegate）直接 await；同一轮的多个 concurrency_safe
-      工具会并发执行（见 _execute_calls）。
+    - 协程工具（如 delegate）直接 await；同一轮里连续的 concurrency_safe
+      调用会成段并发，不能并行的调用作为屏障（见 _execute_calls）。
 
 分工说明（对应 nanobot 的架构）：
     runner 只管"这一条会话的 ReAct 循环"——它不知道有总线、有渠道、有多个会话；
@@ -31,12 +31,17 @@ from ..providers.base import DeltaCallback, Message, ToolCall, Usage
 from ..utils.tracing import observation, record_iteration, record_tool_call
 from .request import current_request_context
 from .tools import Tool, available_tools
+from .tools.policy import approval_required
 
 logger = logging.getLogger(__name__)
 
 EventCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
 _EVENT_RESULT_CHARS = 1_200
+
+# 同一个安全段内最多同时执行的工具数。模型可能一次发几十个 grep，
+# 全段并发会瞬间占满线程池，挤占其它会话的工具执行。
+MAX_PARALLEL_TOOLS = 8
 
 
 def _missing_content(finish_reason: str) -> str:
@@ -49,6 +54,41 @@ def _missing_content(finish_reason: str) -> str:
         "（模型没有返回文本内容，"
         f"finish_reason={finish_reason}；请检查端点与模型是否支持当前请求）"
     )
+
+
+def _parallel_safe(tool: Tool | None) -> bool:
+    """该调用能否与相邻的安全调用并发执行。
+
+    ``concurrency_safe`` 只承诺"与同类调用并发安全"。需要用户确认的调用
+    即使标了 safe 也单独执行：两个审批同时弹窗会互相干扰，CLI 还会并发读
+    stdin；``tool_approval="off"`` 时没有确认流程，可以正常并行。
+    """
+    if tool is None or not tool.concurrency_safe:
+        return False
+    return not approval_required(tool.requires_approval)
+
+
+def plan_tool_batches(
+    calls: list[ToolCall], tool_map: dict[str, Tool]
+) -> list[list[int]]:
+    """把一轮工具调用切成"可并行段"和"屏障"。
+
+    连续且都可并行的调用归为一段（段内并发），不能并行的调用单独成段。
+    段与段严格按模型给出的顺序执行，因此"读"不会越过"写"看到中间状态。
+    """
+    batches: list[list[int]] = []
+    run: list[int] = []
+    for index, call in enumerate(calls):
+        if _parallel_safe(tool_map.get(call.name)):
+            run.append(index)
+            continue
+        if run:
+            batches.append(run)
+            run = []
+        batches.append([index])
+    if run:
+        batches.append(run)
+    return batches
 
 
 class AgentRunner:
@@ -174,26 +214,25 @@ class AgentRunner:
         tool_map: dict[str, Tool],
         on_event: EventCallback | None,
     ) -> list[str]:
-        """执行一轮里的全部工具调用。
+        """按"连续安全调用成段并发、其余作为屏障"执行一轮工具调用。
 
-        只有全部工具都明确标记为 ``concurrency_safe`` 时才并发；文件写入、
-        执行命令这类有副作用的工具仍按模型给出的顺序串行，避免竞态。
+        段内用 ``asyncio.gather`` 并发，最多 ``MAX_PARALLEL_TOOLS`` 个；
+        段与段之间严格串行，保证模型给出的先后顺序（例如"先写后读"）不被
+        打乱。返回值按调用原顺序排列，调用方可以直接 zip 回灌。
         """
-        if len(calls) > 1 and all(
-            (tool := tool_map.get(call.name)) is not None and tool.concurrency_safe
-            for call in calls
-        ):
-            return list(
-                await asyncio.gather(
-                    *(
-                        self._execute(call, tool_map, on_event)
-                        for call in calls
-                    )
+        results: list[str] = [""] * len(calls)
+        for batch in plan_tool_batches(calls, tool_map):
+            if len(batch) == 1:
+                index = batch[0]
+                results[index] = await self._execute(calls[index], tool_map, on_event)
+                continue
+            for start in range(0, len(batch), MAX_PARALLEL_TOOLS):
+                chunk = batch[start : start + MAX_PARALLEL_TOOLS]
+                rendered = await asyncio.gather(
+                    *(self._execute(calls[i], tool_map, on_event) for i in chunk)
                 )
-            )
-        results: list[str] = []
-        for call in calls:
-            results.append(await self._execute(call, tool_map, on_event))
+                for index, text in zip(chunk, rendered):
+                    results[index] = text
         return results
 
     async def _execute(
@@ -294,8 +333,6 @@ class AgentRunner:
     @staticmethod
     async def _approved(tool: Tool, arguments: dict) -> bool:
         """有副作用的工具必须得到明确批准；没有确认通道时按拒绝处理。"""
-        from .tools.policy import approval_required
-
         if not approval_required(tool.requires_approval):
             return True
         context = current_request_context()

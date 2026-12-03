@@ -2,6 +2,7 @@
 
 匹配全部是确定性的字符串/结构判断，不调用模型，因此同一份结果可以反复
 复算、对比历史版本。指标按用例和调用两个粒度统计，避免长会话把比率带偏。
+检索 Recall@K 同样在这里按确定性规则计算，与答案引用召回相互独立。
 """
 
 from __future__ import annotations
@@ -10,6 +11,9 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from .schema import Expectations
+
+# 检索 Recall@K 的默认 K 档；保持较小集合，便于报告横向对比。
+RETRIEVAL_KS = (1, 3, 5)
 
 
 @dataclass
@@ -33,6 +37,9 @@ class CaseResult:
     citation_expected: int = 0
     citation_matched_returned: int = 0
     citation_matched_expected: int = 0
+    # 检索器直测结果：{"1": {"matched": int, "recall": float, "full_hit": bool}, ...}
+    # 键是 str(k) 以便 JSON 序列化；空字典表示该用例未做检索测量。
+    retrieval: dict[str, dict] = field(default_factory=dict)
     prompt_tokens: list[int] = field(default_factory=list)
     prompt_budget: int = 0
     overflow: bool = False
@@ -192,6 +199,37 @@ def score_citations(
     )
 
 
+def score_retrieval(
+    payload: list[dict],
+    expect: Expectations,
+    ks: tuple[int, ...] = RETRIEVAL_KS,
+) -> dict[str, dict]:
+    """检索 Recall@K：对检索结果切片，统计每个 K 档的期望引用命中情况。
+
+    ``payload`` 是检索器返回的引用列表（按得分排序），匹配规则与
+    ``score_citations`` 一致（来源一致 + 片段包含）。返回以 ``str(k)``
+    为键的字典，值含 ``matched``（命中的期望引用数）、``recall``
+    （matched / 期望引用总数）与 ``full_hit``（期望引用是否全部命中）。
+    没有 citations 期望时返回空字典，表示该用例不适用此指标。
+    """
+    results: dict[str, dict] = {}
+    if not expect.citations:
+        return results
+    for k in ks:
+        topk = payload[:k]
+        matched = sum(
+            1
+            for item in expect.citations
+            if any(citation_matches(item, hit) for hit in topk)
+        )
+        results[str(k)] = {
+            "matched": matched,
+            "recall": round(matched / len(expect.citations), 4),
+            "full_hit": matched == len(expect.citations),
+        }
+    return results
+
+
 def tool_events_summary(
     events: list[dict],
 ) -> tuple[int, int, list[str], dict[str, int], list[str]]:
@@ -248,6 +286,10 @@ def aggregate(results: list[CaseResult], prompt_budget: int) -> dict:
     answer_ok = sum(1 for item in results if item.answer_ok)
     citation_cases = [item for item in results if item.citation_ok is not None]
     recovery_cases = [item for item in results if item.recovery_case]
+    retrieval_cases = [item for item in results if item.retrieval]
+    retrieval_keys = sorted(
+        {key for item in retrieval_cases for key in item.retrieval}, key=int
+    )
 
     total_calls = sum(item.tool_calls for item in results)
     successful_calls = sum(item.tool_success for item in results)
@@ -264,7 +306,7 @@ def aggregate(results: list[CaseResult], prompt_budget: int) -> dict:
     matched_expected = sum(item.citation_matched_expected for item in results)
     expected_citations = sum(item.citation_expected for item in results)
 
-    return {
+    metrics: dict[str, float | int | None] = {
         "total_cases": total,
         "answer_accuracy": _rate(answer_ok, total),
         "citation_accuracy": _rate(
@@ -290,7 +332,20 @@ def aggregate(results: list[CaseResult], prompt_budget: int) -> dict:
         "recovery_cases": len(recovery_cases),
         "recovered": sum(1 for item in recovery_cases if item.recovered),
         "prompt_budget": prompt_budget,
+        "retrieval_cases": len(retrieval_cases),
     }
+    for key in retrieval_keys:
+        subset = [item for item in retrieval_cases if key in item.retrieval]
+        matched = sum(int(item.retrieval[key]["matched"]) for item in subset)
+        expected = sum(item.citation_expected for item in subset)
+        # retrieval_recall@k 是微平均（引用级），retrieval_case_hit@k 是宏平均
+        # （用例级，要求期望引用全部命中才算该用例命中）。
+        metrics[f"retrieval_recall@{key}"] = _rate(matched, expected)
+        metrics[f"retrieval_case_hit@{key}"] = _rate(
+            sum(1 for item in subset if item.retrieval[key]["full_hit"]),
+            len(subset),
+        )
+    return metrics
 
 
 def aggregate_by_category(results: list[CaseResult], prompt_budget: int) -> dict[str, dict]:

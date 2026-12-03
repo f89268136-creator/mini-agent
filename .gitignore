@@ -22,6 +22,8 @@ env/
 .mini_agent_todos/
 .mini_agent_knowledge/
 .mini_agent_skills/
+.mini_agent_checkpoints/
+.mini_agent_intents.json
 *.jsonl.tmp
 
 # ---------- 凭据与密钥（永不入库） ----------

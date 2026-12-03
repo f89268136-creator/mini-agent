@@ -1,7 +1,8 @@
-"""长期记忆存储：每个会话一份 JSONL，跨进程重启保留。
+"""长期记忆存储：每个作用域一份 JSONL，跨进程重启保留。
 
-与 session/ 的对话历史不同，这里只存"值得长期记住"的条目：
-- 按 session_key 隔离，不同用户/渠道之间不会串记忆；
+- 会话记忆按 session_key 隔离；
+- 用户级跨会话记忆由 :class:`~.hybrid.HybridMemoryBackend` 路由到 Mem0，
+  本地 ``MemoryStore`` 不再保存 ``user:`` 键；
 - 每条记忆有 id，模型可精确删除某一条；
 - 单进程内用锁串行化读写，写入走临时文件 + os.replace；
 - 读取时跳过损坏行；容量有硬上限，超出后淘汰最旧的条目。
@@ -295,7 +296,7 @@ class MemoryStore:
 
     def _write_locked(self, key: str, entries: list[MemoryEntry]) -> None:
         path = self._path(key)
-        _prepare_directory(self.directory)
+        _prepare_directory(os.path.dirname(path) or self.directory)
         lines = [json.dumps(entry.to_dict(), ensure_ascii=False) for entry in entries]
         fd, temp_path = tempfile.mkstemp(prefix=".memory-", suffix=".tmp", dir=self.directory)
         try:

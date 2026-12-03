@@ -18,11 +18,12 @@ from pathlib import Path
 
 from ..agent.loop import _SUMMARY_SYSTEM_PROMPT
 from ..agent.token_budget import estimate_messages_tokens
-from ..agent.tools.knowledge import get_knowledge_base
+from ..agent.tools.knowledge import citation_payload, get_knowledge_base
 from ..config import MiniConfig
 from ..providers.base import DeltaCallback, LLMProvider, LLMResponse, Message
 from ..sdk import MiniBot
 from .metrics import (
+    RETRIEVAL_KS,
     CaseResult,
     aggregate,
     aggregate_by_category,
@@ -30,6 +31,7 @@ from .metrics import (
     check_tool_expectations,
     match_answer,
     score_citations,
+    score_retrieval,
     tool_events_summary,
 )
 from .schema import EvalCase
@@ -120,6 +122,7 @@ def _build_config(base: MiniConfig, case: EvalCase, root: Path) -> MiniConfig:
         knowledge_dir=str(root / "knowledge"),
         memory_backend="local",
         memory_enabled=True,
+        memory_cross_session=False,
         todos_enabled=True,
         skills_enabled=False,
         embedding_backend="hashing",
@@ -179,6 +182,21 @@ async def _seed_knowledge(case: EvalCase) -> None:
         await kb.ingest(
             document["text"], source=document["source"], replace_source=True
         )
+
+
+async def _measure_retrieval(case: EvalCase) -> dict[str, dict]:
+    """检索器直测 Recall@K：绕过模型，直接对知识库提问并切片统计命中。
+
+    只对声明了 citations 期望且提供了知识库文档的用例测量；在跑模型之前
+    调用，保证结果与模型行为无关、可重复（评测使用离线哈希嵌入）。
+    """
+    if not case.expect.citations or not case.setup.knowledge:
+        return {}
+    kb = get_knowledge_base()
+    max_k = max(RETRIEVAL_KS)
+    hits = await kb.search_hits(case.question, top_k=max_k)
+    payload = citation_payload(hits, max_items=max_k)
+    return score_retrieval(payload, case.expect, RETRIEVAL_KS)
 
 
 def _check_files(workspace: Path, case: EvalCase) -> bool:
@@ -323,6 +341,10 @@ async def run_case(
         session = bot.sessions.get_or_create(key)
         await _seed_memory(bot, case, key)
         await _seed_knowledge(case)
+        try:
+            result.retrieval = await _measure_retrieval(case)
+        except Exception:  # noqa: BLE001 - 检索测量失败不应拖垮整条用例
+            logger.warning("检索 Recall@K 测量失败: %s", case.id, exc_info=True)
 
         injected = None
         if case.setup.failure == "provider_transient":
@@ -454,12 +476,38 @@ def render_markdown(report: dict) -> str:
         f"{_metric(metrics['recovered'], metrics['recovery_cases'])} |",
         f"| 用例通过率 | {_percent(metrics['case_pass_rate'])} | "
         f"{_metric(metrics['cases_passed'], metrics['total_cases'])} |",
-        "",
-        "## 分类明细",
-        "",
-        "| 分类 | 通过率 | 回答正确率 | 引用准确率 | 工具成功率 | 超限率 | 恢复率 |",
-        "| --- | --- | --- | --- | --- | --- | --- |",
     ]
+    retrieval_keys = sorted(
+        (key for key in metrics if key.startswith("retrieval_recall@")),
+        key=lambda item: int(item.rsplit("@", 1)[1]),
+    )
+    if retrieval_keys:
+        lines.extend(
+            [
+                "",
+                "## 检索 Recall@K（检索器直测，不经过模型）",
+                "",
+                f"参与用例：{metrics['retrieval_cases']} 条（带 citations 期望且有知识库文档）",
+                "",
+                "| K | 引用召回（微平均） | 用例全命中率 |",
+                "| --- | --- | --- |",
+            ]
+        )
+        for key in retrieval_keys:
+            k = key.rsplit("@", 1)[1]
+            lines.append(
+                f"| {k} | {_percent(metrics[key])} | "
+                f"{_percent(metrics.get(f'retrieval_case_hit@{k}'))} |"
+            )
+    lines.extend(
+        [
+            "",
+            "## 分类明细",
+            "",
+            "| 分类 | 通过率 | 回答正确率 | 引用准确率 | 工具成功率 | 超限率 | 恢复率 |",
+            "| --- | --- | --- | --- | --- | --- | --- |",
+        ]
+    )
     for category, item in report["by_category"].items():
         lines.append(
             f"| {category} | {_percent(item['case_pass_rate'])} | "

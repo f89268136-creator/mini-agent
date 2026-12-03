@@ -53,6 +53,10 @@ class Mem0Store:
         if not enabled:
             return
 
+        # Mem0 默认把配置/历史写到 ~/.mem0；在部分 Windows 环境该目录可能
+        # 不可写。优先把 MEM0_DIR 指向项目自己的 mem0_dir。
+        os.environ.setdefault("MEM0_DIR", os.path.abspath(directory))
+        os.environ.setdefault("MEM0_TELEMETRY", "False")
         try:
             from mem0 import Memory
         except ImportError as exc:
@@ -90,6 +94,10 @@ class Mem0Store:
                 },
             },
             "history_db_path": os.path.abspath(os.path.join(directory, "history.db")),
+            "custom_instructions": (
+                "请用中文提取和保存长期记忆，保留用户原意，不要翻译成英文；"
+                "只保留稳定的事实、偏好和约定。"
+            ),
         }
         try:
             self._memory = Memory.from_config(config)
@@ -250,6 +258,25 @@ class Mem0Store:
             if entry.text == text:
                 return entry
         return None
+
+    def close(self) -> None:
+        """关闭 Mem0 内部 Qdrant 客户端，避免退出时 portalocker/__del__ 噪音。"""
+        memory = self._memory
+        self._memory = None
+        if memory is None:
+            return
+        vector_store = getattr(memory, "vector_store", None)
+        client = getattr(vector_store, "client", None)
+        if client is not None and hasattr(client, "close"):
+            try:
+                client.close()
+            except Exception:  # noqa: BLE001
+                logger.debug("关闭 Mem0 Qdrant 客户端失败", exc_info=True)
+        if vector_store is not None:
+            try:
+                vector_store.client = None
+            except Exception:  # noqa: BLE001
+                pass
 
     def _call(self, action: str, func: Any, *args: Any, **kwargs: Any) -> Any:
         try:
