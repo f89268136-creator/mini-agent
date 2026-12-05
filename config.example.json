@@ -78,5 +78,11 @@
   "knowledge_top_k": 4,
   "knowledge_min_score": 0.0,
   "knowledge_lexical_weight": 0.35,
-  "knowledge_mmr_lambda": 0.7
+  "knowledge_heading_weight": 0.1,
+  "knowledge_exact_weight": 0.1,
+  "knowledge_fusion": "weighted",
+  "knowledge_candidate_pool": 100,
+  "knowledge_rrf_k": 60,
+  "knowledge_rerank_top_n": 0,
+  "knowledge_dedupe_documents": true
 }

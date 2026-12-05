@@ -537,6 +537,18 @@ class _FakeIM:
 
 
 class FeishuStreamingTests(unittest.IsolatedAsyncioTestCase):
+    class _FlakyCardKit(_FakeCardKit):
+        def __init__(self, *, code: int, failures: int) -> None:
+            super().__init__()
+            self.code = code
+            self.failures = failures
+
+        def _content(self, request):
+            if self.failures:
+                self.failures -= 1
+                return SimpleNamespace(success=lambda: False, code=self.code, msg="injected")
+            return super()._content(request)
+
     async def test_partial_deltas_create_and_close_stream_card(self) -> None:
         import lark_oapi.api.cardkit.v1  # noqa: F401 - 预热，避免线程首次导入拖慢用例
 
@@ -561,7 +573,7 @@ class FeishuStreamingTests(unittest.IsolatedAsyncioTestCase):
         )
         await asyncio.sleep(0.2)
         await channel.send(
-            OutboundMessage(channel="feishu", to="oc_a", text="你好")
+            OutboundMessage(channel="feishu", to="oc_a", text="你好呀")
         )
 
         self.assertEqual(cardkit.created, 1)
@@ -569,6 +581,103 @@ class FeishuStreamingTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(len(cardkit.settings_calls), 1)
         self.assertEqual(len(im.sent), 1)  # 只有卡片消息，没有重复发文本
         self.assertNotIn("oc_a", channel._streams)
+
+    async def test_duplicate_final_frame_skips_card_update(self) -> None:
+        import lark_oapi.api.cardkit.v1  # noqa: F401 - 预热，避免线程首次导入拖慢用例
+
+        channel = _TestChannel(_Bus())
+        channel._running = True
+        channel.stream_interval = 0.0
+        channel.stream_min_chars = 0
+        channel.stream_min_new_chars = 0
+        cardkit = _FakeCardKit()
+        im = _FakeIM()
+        channel._client = SimpleNamespace(
+            cardkit=SimpleNamespace(v1=cardkit),
+            im=SimpleNamespace(v1=SimpleNamespace(message=im)),
+        )
+
+        await channel.send(
+            OutboundMessage(channel="feishu", to="oc_a", text="你", partial=True)
+        )
+        await asyncio.sleep(0.2)
+        await channel.send(
+            OutboundMessage(channel="feishu", to="oc_a", text="好", partial=True)
+        )
+        await asyncio.sleep(0.1)
+        await channel.send(
+            OutboundMessage(channel="feishu", to="oc_a", text="你好")
+        )
+
+        self.assertEqual(channel.stream_metrics()["final_skip"], 1)
+        self.assertEqual(len(im.sent), 1)
+        self.assertNotIn("oc_a", channel._streams)
+
+    async def test_transient_update_retries_then_keeps_card(self) -> None:
+        import lark_oapi.api.cardkit.v1  # noqa: F401
+
+        channel = _TestChannel(_Bus())
+        channel._running = True
+        channel.stream_interval = 0.0
+        channel.stream_min_chars = 0
+        channel.stream_min_new_chars = 0
+        cardkit = self._FlakyCardKit(code=429, failures=1)
+        im = _FakeIM()
+        channel._client = SimpleNamespace(
+            cardkit=SimpleNamespace(v1=cardkit),
+            im=SimpleNamespace(v1=SimpleNamespace(message=im)),
+        )
+
+        await channel.send(
+            OutboundMessage(channel="feishu", to="oc_a", text="你", partial=True)
+        )
+        await asyncio.sleep(0.1)
+        await channel.send(
+            OutboundMessage(channel="feishu", to="oc_a", text="好", partial=True)
+        )
+        await asyncio.sleep(0.3)
+        await channel.send(
+            OutboundMessage(channel="feishu", to="oc_a", text="你好")
+        )
+
+        metrics = channel.stream_metrics()
+        self.assertEqual(metrics["card_retry"], 1)
+        self.assertEqual(metrics["card_retry_success"], 1)
+        self.assertEqual(len(im.sent), 1)
+        self.assertNotIn("oc_a", channel._streams)
+
+    async def test_failed_update_falls_back_to_tail_only(self) -> None:
+        import lark_oapi.api.cardkit.v1  # noqa: F401
+
+        channel = _TestChannel(_Bus())
+        channel._running = True
+        channel.stream_interval = 0.0
+        channel.stream_min_chars = 0
+        channel.stream_min_new_chars = 0
+        cardkit = self._FlakyCardKit(code=400, failures=10)
+        im = _FakeIM()
+        channel._client = SimpleNamespace(
+            cardkit=SimpleNamespace(v1=cardkit),
+            im=SimpleNamespace(v1=SimpleNamespace(message=im)),
+        )
+
+        await channel.send(
+            OutboundMessage(channel="feishu", to="oc_a", text="你", partial=True)
+        )
+        await asyncio.sleep(0.1)
+        await channel.send(
+            OutboundMessage(channel="feishu", to="oc_a", text="好", partial=True)
+        )
+        await asyncio.sleep(0.1)
+        await channel.send(
+            OutboundMessage(channel="feishu", to="oc_a", text="你好呀")
+        )
+
+        self.assertEqual(len(im.sent), 2)  # 先卡片消息，再尾部文本
+        tail_text = json.loads(im.sent[1].body.content)["text"]
+        self.assertTrue(tail_text.startswith("（续）"))
+        self.assertIn("好呀", tail_text)
+        self.assertEqual(channel.stream_metrics()["tail_fallback"], 1)
 
 
 class FeishuCredentialTests(unittest.TestCase):

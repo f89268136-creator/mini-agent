@@ -36,7 +36,7 @@ from ..utils.tracing import (
     turn_span,
 )
 from .commands import CommandContext, CommandRegistry
-from .checkpoint import TurnCheckpoint, reset_checkpoint, set_checkpoint
+from .checkpoint import CheckpointStore, RunCheckpoint, reset_checkpoint, set_checkpoint
 from .context import ContextBuilder, split_user_turns
 from .intent import IntentDecision, IntentRouter
 from .request import ApprovalCallback, RequestContext, request_scope
@@ -205,6 +205,7 @@ class AgentLoop:
         self.checkpoint_enabled = bool(checkpoint_enabled)
         self.checkpoint_dir = checkpoint_dir or ".mini_agent_checkpoints"
         self.checkpoint_max_file_mb = int(checkpoint_max_file_mb)
+        self.checkpoint_store = CheckpointStore(self.checkpoint_dir)
         self.intent_router = intent_router
         # load_skill 工具通过进程级注册表按名读正文；一次进程只应装配一套技能目录。
         configure_skill_registry(skills)
@@ -507,14 +508,18 @@ class AgentLoop:
         baseline = len(session.messages)
         session.add_message(Message(role="user", content=text))
         tool_events: list[dict] = []
-        checkpoint: TurnCheckpoint | None = None
+        checkpoint: RunCheckpoint | None = None
         checkpoint_token = None
         if self.checkpoint_enabled:
             try:
-                checkpoint = TurnCheckpoint(
-                    self.checkpoint_dir,
+                checkpoint = self.checkpoint_store.create(
                     key,
+                    baseline_messages=baseline,
                     max_file_mb=self.checkpoint_max_file_mb,
+                    agent_state={"phase": "running", "iteration": 0},
+                )
+                checkpoint.set_conversation_pointer(
+                    current_messages=len(session.messages)
                 )
                 checkpoint_token = set_checkpoint(checkpoint)
             except Exception:
@@ -562,6 +567,37 @@ class AgentLoop:
 
             async def collect_event(event: dict) -> None:
                 tool_events.append(event)
+                if checkpoint is not None:
+                    try:
+                        if (
+                            event.get("type") == "tool_start"
+                            and event.get("side_effect")
+                        ):
+                            checkpoint.set_pending_action(
+                                {
+                                    "tool_call": {
+                                        "id": event.get("id"),
+                                        "name": event.get("name"),
+                                        "arguments": event.get("arguments"),
+                                    },
+                                    "approval": "pending",
+                                },
+                                status="waiting_approval",
+                            )
+                        elif event.get("type") == "tool_end":
+                            checkpoint.clear_pending_action(status="running")
+                            checkpoint.set_agent_state(
+                                {
+                                    "phase": "tool",
+                                    "last_tool": event.get("name"),
+                                    "last_tool_ok": bool(event.get("ok")),
+                                    "last_tool_denied": bool(event.get("denied")),
+                                }
+                            )
+                    except Exception:
+                        logger.warning(
+                            "更新 checkpoint 工具状态失败", exc_info=True
+                        )
                 if on_event is not None:
                     await on_event(event)
 
@@ -661,10 +697,23 @@ class AgentLoop:
             # 否则下一轮会出现"用户连说两句却没有回答"的伪上下文。
             if checkpoint is not None:
                 try:
-                    await asyncio.to_thread(checkpoint.rollback)
+                    checkpoint.set_status("failed")
+                    checkpoint.set_conversation_pointer(
+                        current_messages=len(session.messages)
+                    )
+                    await asyncio.to_thread(checkpoint.rollback_workspace)
                 except Exception:
                     logger.exception("回滚回合 checkpoint 失败")
             del session.messages[baseline:]
+            if checkpoint is not None:
+                try:
+                    checkpoint.set_conversation_pointer(
+                        current_messages=len(session.messages)
+                    )
+                except Exception:
+                    logger.warning(
+                        "更新 checkpoint 会话指针失败", exc_info=True
+                    )
             # 已经成功执行的副作用工具无法随历史回滚；记下来，重试前必须提醒
             # 用户，避免"重试一次就再写一遍文件 / 再执行一遍命令"。
             side_effects = sorted(
@@ -672,8 +721,10 @@ class AgentLoop:
                     str(event.get("name"))
                     for event in tool_events
                     if event.get("type") == "tool_end"
-                    and event.get("ok")
-                    and event.get("side_effect")
+                    and (
+                        (event.get("ok") and event.get("side_effect"))
+                        or event.get("side_effect_unknown")
+                    )
                 }
             )
             if side_effects:
@@ -687,7 +738,13 @@ class AgentLoop:
 
         if checkpoint is not None:
             try:
-                await asyncio.to_thread(checkpoint.commit)
+                checkpoint.set_conversation_pointer(
+                    current_messages=len(session.messages)
+                )
+                checkpoint.set_agent_state(
+                    {"phase": "completed", "tool_count": len(tool_events)}
+                )
+                await asyncio.to_thread(checkpoint.commit_workspace)
             except Exception:
                 logger.exception("提交回合 checkpoint 失败")
 

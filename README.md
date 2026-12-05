@@ -1,8 +1,8 @@
-# mini_agent
+# WorkLoom 知作工坊
 
-面向生产环境的轻量异步 AI Agent 运行时：一条命令启动，自带 Web 界面，工具、记忆、检索、多智能体、评测与部署细节都是默认能力，而不是可选插件。
+单用户、本地优先的知识与任务工作台：导入文档构建个人知识库，基于 RAG 提供带来源引用的精准问答，并通过 ReAct 工具调用与 TodoList 任务清单完成多步骤任务。知识、执行与运行状态都留在本地，安全、可恢复、可持续积累。
 
-- 单进程、可自托管：`pip install ./mini_agent` 后 `mini-agent` 即可用
+- 单进程、可自托管：`pip install ./mini_agent` 后 `workloom` 即可用
 - 严格配置：每个字段做类型与范围校验，坏配置在启动阶段就说清楚
 - 密钥不落盘：优先写入系统钥匙串，配置文件只存与默认值的差异
 - 可嵌入：`MiniBot` 门面与 `Agent` 轻量门面都能直接 `await bot.chat(...)`
@@ -51,7 +51,7 @@
 | 跨会话记忆 | 默认开启；`memory_backend=hybrid` 时会话本地 + 用户级 Mem0，`scope="user"` 写入，最多占记忆预算四成 |
 | 记忆固化 | 规则兜底：识别"我叫 X""记住 …"这类高置信陈述自动入库，宁缺毋滥 |
 | 意图识别 | 规则优先；可选示例向量召回与 LLM JSON 兜底，意图只做提示/路由，不替代工具审批 |
-| RAG 知识库 | 语义切块（默认 500 字 / 重叠 50）+ 持久化索引 + 关键词×向量混合检索 + MMR 去冗余 |
+| RAG 知识库 | 语义切块（默认 500 字 / 重叠 50）+ 持久化索引 + 关键词×向量混合检索（加权融合 / RRF 两阶段） |
 | 离线嵌入 | `embedding_backend=hashing` 时不联网也能检索；`openai` 走远端嵌入模型 |
 
 ### 4. 多智能体与技能
@@ -83,13 +83,13 @@ python -m pip install "./mini_agent[feishu]"
 2. 扫码连接飞书（会在你当前企业里自动创建一个机器人应用，Secret 存入系统钥匙串）：
 
 ```bash
-mini-agent feishu-login
+workloom feishu-login
 ```
 
 3. 之后直接启动即可，Web + 飞书一起可用：
 
 ```bash
-mini-agent
+workloom
 ```
 
 首次启动如果检测到飞书已启用但没有凭据，也会自动进入扫码流程。
@@ -100,7 +100,7 @@ mini-agent
 
 群聊默认只在消息 @ 机器人时响应；需要响应全部群消息才设 `feishu_group_policy="open"`，只想忽略群聊设 `"off"`。
 
-飞书输出使用 CardKit 流式卡片：首个增量直接写入卡片，后续按约 0.2 秒/20 字符节流更新，最终关闭流式模式；短回答（不足 80 字）直接发最终文本，避免卡片创建开销。应用没有 CardKit 权限时会自动回退为普通文本。飞书里的有副作用工具仍按 fail-closed 拒绝（文本审批待补）。
+飞书输出使用 CardKit 流式卡片：首个增量直接写入卡片，后续按约 0.2 秒/20 字符节流更新，最终关闭流式模式；短回答（不足 80 字）直接发最终文本，避免卡片创建开销。CardKit 写请求对 429/5xx 做有限退避重试；最终帧内容未变化时跳过重复更新；卡片更新失败时只补发未发送尾部，避免重发全文。应用没有 CardKit 权限时会自动回退为普通文本。飞书里的有副作用工具仍按 fail-closed 拒绝（文本审批待补）。
 
 Web 界面包含：对话流式渲染、会话切换/删除、记忆与任务清单查看、知识库导入/重建索引、配置编辑与连通性测试、工具审批弹窗。
 
@@ -164,8 +164,11 @@ JSONL 增量追加（只写水位线之后的新消息），写完 `flush + fsyn
 **`agent/intent.py` 意图识别**
 规则优先（技能名、文件操作、记忆陈述、代码排错），规则不确定时可用示例句向量匹配，仍不确定且显式开启 `intent_llm_enabled` 时才调用 LLM 输出 JSON。结果只作为 `extra_system` 提示或技能路由，低置信回退普通 chat，不替代工具审批。
 
+**`agent/checkpoint.py` 运行 checkpoint**
+每轮创建 `RunCheckpoint`，持久化 `run_id`、`status`、`agent_state`、`conversation_pointer`、`pending_action`、`workspace_snapshot` 和递增 `version`。`write_file` / `edit_file` 修改前写入工作区快照；回合成功标记 `completed` 并清理备份，异常标记 `rolled_back` 并恢复文件。备份本身失败（I/O 错误）时工具拒绝写入，避免“写成功但无法回滚”。当前仍未覆盖 `run_shell`、memory、todo 和知识库的强回滚。
+
 **`agent/tools/knowledge.py` RAG**
-按段落语义切块 → 嵌入（或 hashing）→ 落盘索引；检索时关键词与向量分数加权融合（`knowledge_lexical_weight`），再用 MMR（`knowledge_mmr_lambda`）去掉重复片段，最后取 `top_k`。支持按来源删除与重建索引。
+按段落语义切块 → 嵌入（或 hashing）→ 落盘索引；检索时按配置做加权融合（`knowledge_fusion=weighted`）或 RRF 两阶段融合（`knowledge_fusion=rrf`，粗检索各取 `knowledge_candidate_pool` 名后按 `knowledge_rrf_k` 做倒数排名融合），最后取 `top_k`。支持按来源删除与重建索引。
 
 **`agent/tools/registry.py` 工具注册表**
 `@register_tool` 装饰函数即注册，参数 JSON Schema 从类型注解自动生成；`available` 回调做开关门控，`requires_approval` 触发人审，`is_async` 决定执行方式。模型看到的 schema 就是注册表里的实时状态。
@@ -243,9 +246,9 @@ python -m pip install "./mini_agent[feishu]"     # 飞书渠道（lark-oapi）
 **1）Web 界面 + 已配置渠道（默认，推荐）**
 
 ```bash
-mini-agent                 # Web + 配置里的 feishu/echo（CLI 除外）
+workloom                 # Web + 配置里的 feishu/echo（CLI 除外）
 python -m mini_agent       # 等价写法
-mini-agent web             # 只启动 Web，便于单独排查
+workloom web             # 只启动 Web，便于单独排查
 ```
 
 首次运行没有密钥时会落到设置页：填端点、模型、密钥，点"测试连接"通过后即可对话。密钥存入系统钥匙串，之后启动不再询问。
@@ -253,18 +256,18 @@ mini-agent web             # 只启动 Web，便于单独排查
 **2）终端对话**
 
 ```bash
-mini-agent chat
-mini-agent chat -s work:daily      # 指定会话键
-mini-agent -m "帮我总结 README"    # 单轮：答完即退出
+workloom chat
+workloom chat -s work:daily      # 指定会话键
+workloom -m "帮我总结 README"    # 单轮：答完即退出
 ```
 
 **3）一次性配置（无图形界面）**
 
 ```bash
-mini-agent login           # 终端向导，把密钥写入钥匙串
-mini-agent init            # 生成最小配置文件 .mini_agent.json
-mini-agent doctor          # 环境诊断：Python、密钥、目录、渠道、工具
-mini-agent --check         # 打印生效配置与启用工具后退出
+workloom login           # 终端向导，把密钥写入钥匙串
+workloom init            # 生成最小配置文件 .mini_agent.json
+workloom doctor          # 环境诊断：Python、密钥、目录、渠道、工具
+workloom --check         # 打印生效配置与启用工具后退出
 ```
 
 ### 子命令与常用参数
@@ -297,13 +300,13 @@ mini-agent --check         # 打印生效配置与启用工具后退出
 # Ollama
 export OPENAI_BASE_URL="http://127.0.0.1:11434/v1"
 export MODEL="qwen2.5:7b"
-mini-agent
+workloom
 
 # 通义千问（DashScope 兼容模式）
 export OPENAI_BASE_URL="https://dashscope.aliyuncs.com/compatible-mode/v1"
 export OPENAI_API_KEY="sk-..."
 export MODEL="qwen-plus"
-mini-agent
+workloom
 ```
 
 本地端点（`127.0.0.1` / `localhost`）默认允许无密钥；远程端点缺密钥会在启动阶段直接报错。
@@ -325,7 +328,7 @@ mini-agent
 | `MINI_SESSIONS_DIR` / `MINI_MEMORY_DIR` / `MINI_TODOS_DIR` / `MINI_KNOWLEDGE_DIR` | 各类数据目录 |
 | `MINI_MEMORY_BACKEND` | `local` / `mem0` / `hybrid`（hybrid=会话本地、用户级 Mem0） |
 | `MINI_MEMORY_CROSS_SESSION` / `MINI_MEMORY_USER_ID` | 跨会话记忆开关 / 用户标识（默认 `local`） |
-| `FEISHU_APP_ID` / `FEISHU_APP_SECRET` | 飞书应用 ID / 可选 Secret；推荐用 `mini-agent feishu-login` 扫码，Secret 自动进钥匙串（环境变量优先级最低） |
+| `FEISHU_APP_ID` / `FEISHU_APP_SECRET` | 飞书应用 ID / 可选 Secret；推荐用 `workloom feishu-login` 扫码，Secret 自动进钥匙串（环境变量优先级最低） |
 | `MINI_FEISHU_DOMAIN` / `MINI_FEISHU_GROUP_POLICY` | `feishu`/`lark`；群聊策略 `mention`/`open`/`off` |
 | `MINI_FEISHU_ALLOWED_CHATS` | 只响应这些 chat_id，逗号分隔 |
 | `MINI_EMBEDDING_BACKEND` | `openai` 或 `hashing`（离线） |
@@ -387,7 +390,7 @@ mini-agent
 | 长期记忆（会话） | `.mini_agent_memory/`（`<hash>.jsonl`） |
 | 长期记忆（用户级 Mem0） | `.mini_agent_mem0/`（本地 Qdrant + history.db） |
 | 任务清单 | `.mini_agent_todos/` |
-| 知识库索引 | `.mini_agent_knowledge/` |
+| 知识库索引 | `.mini_agent_knowledge/`（`index.sqlite3`；旧 `index.jsonl` 自动迁移） |
 | 用户级配置 / 技能 / 单实例记录 | `~/.mini_agent/` |
 | 密钥 | 系统钥匙串（Windows 凭据管理器 / macOS Keychain / Secret Service） |
 
@@ -421,7 +424,7 @@ Web 渠道只监听 `127.0.0.1` 且没有内建登录，本机使用是安全的
 
 **端口被占用**：本机模式下会自动尝试相邻端口；想固定端口就用 `--port` 或 `MINI_SERVICE=1`，冲突时会明确报错。
 
-**提示未配置 API 密钥**：远程端点必须给密钥。跑 `mini-agent login`，或设 `OPENAI_API_KEY`；纯本地模型可加 `allow_no_api_key=true`。
+**提示未配置 API 密钥**：远程端点必须给密钥。跑 `workloom login`，或设 `OPENAI_API_KEY`；纯本地模型可加 `allow_no_api_key=true`。
 
 **工具里没有 `run_shell`**：默认关闭，需要显式 `allow_shell=true`；开启后命令仍在工作区沙箱内执行。
 

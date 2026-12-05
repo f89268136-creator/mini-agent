@@ -34,7 +34,7 @@ from .agent.tools import (
     configure_tool_timeout,
     describe_policy,
 )
-from .agent.tools.knowledge import get_knowledge_base
+from .agent.tools.knowledge import CrossEncoderReranker, get_knowledge_base
 from . import __version__
 from .bus import MessageBus
 from .channels import Channel, WebChannel, build_channels, validate_channels
@@ -83,7 +83,12 @@ _PROCESS_GLOBAL_FIELDS = (
     "knowledge_top_k",
     "knowledge_min_score",
     "knowledge_lexical_weight",
-    "knowledge_mmr_lambda",
+    "knowledge_heading_weight",
+    "knowledge_exact_weight",
+    "knowledge_candidate_pool",
+    "knowledge_rrf_k",
+    "knowledge_rerank_top_n",
+    "knowledge_dedupe_documents",
     "multi_agent_enabled",
     "max_concurrent_subagents",
     "subagent_timeout",
@@ -123,8 +128,7 @@ _RUNTIME_CONFIG_FIELDS = frozenset(
         "knowledge_top_k",
         "knowledge_min_score",
         "knowledge_lexical_weight",
-        "knowledge_mmr_lambda",
-        "multi_agent_enabled",
+            "multi_agent_enabled",
         "max_concurrent_subagents",
         "subagent_timeout",
         "subagent_max_result_chars",
@@ -441,8 +445,19 @@ class MiniBot:
             index_dir=config.knowledge_dir,
             min_score=config.knowledge_min_score,
             lexical_weight=config.knowledge_lexical_weight,
-            mmr_lambda=config.knowledge_mmr_lambda,
+            heading_weight=config.knowledge_heading_weight,
+            exact_weight=config.knowledge_exact_weight,
             default_top_k=config.knowledge_top_k,
+            fusion=config.knowledge_fusion,
+            candidate_pool=config.knowledge_candidate_pool,
+            rrf_k=config.knowledge_rrf_k,
+            reranker=(
+                CrossEncoderReranker()
+                if config.knowledge_rerank_top_n > 0
+                else None
+            ),
+            rerank_top_n=config.knowledge_rerank_top_n,
+            dedupe_documents=config.knowledge_dedupe_documents,
         )
 
     # ------------------------------------------------------------------
@@ -470,7 +485,7 @@ class MiniBot:
         if not isinstance(payload, dict):
             raise ConfigError("配置必须是 JSON 对象")
         if "api_key" in payload or "api_base" in payload:
-            raise ConfigError("端点与密钥请使用首启设置页或 mini-agent login 修改")
+            raise ConfigError("端点与密钥请使用首启设置页或 workloom login 修改")
         unknown = sorted(set(payload) - _RUNTIME_CONFIG_FIELDS)
         if unknown:
             raise ConfigError("不支持在运行时修改：" + "、".join(unknown))
@@ -517,7 +532,13 @@ class MiniBot:
         if knowledge is not None:
             knowledge.min_score = candidate.knowledge_min_score
             knowledge.lexical_weight = candidate.knowledge_lexical_weight
-            knowledge.mmr_lambda = candidate.knowledge_mmr_lambda
+            knowledge.heading_weight = candidate.knowledge_heading_weight
+            knowledge.exact_weight = candidate.knowledge_exact_weight
+            knowledge.fusion = candidate.knowledge_fusion
+            knowledge.candidate_pool = candidate.knowledge_candidate_pool
+            knowledge.rrf_k = candidate.knowledge_rrf_k
+            knowledge.rerank_top_n = candidate.knowledge_rerank_top_n
+            knowledge.dedupe_documents = candidate.knowledge_dedupe_documents
             knowledge.default_top_k = candidate.knowledge_top_k
         configure_policy(
             workspace=candidate.workspace,
@@ -709,7 +730,7 @@ class MiniBot:
         effective = report.config
         if effective.needs_setup():
             raise MissingCredentialsError(
-                "凭据保存后仍无法读取；请改运行 mini-agent login 完成配置"
+                "凭据保存后仍无法读取；请改运行 workloom login 完成配置"
             )
 
         new_provider = build_provider(effective)

@@ -32,6 +32,7 @@ from ..utils.tracing import observation, record_iteration, record_tool_call
 from .request import current_request_context
 from .tools import Tool, available_tools
 from .tools.policy import approval_required
+from .tools.registry import tool_timed_out
 
 logger = logging.getLogger(__name__)
 
@@ -325,8 +326,15 @@ class AgentRunner:
         # Tool.arun_with_status 内部区分同步/协程：同步工具走 asyncio.to_thread，
         # 协程工具留在事件循环里 await。
         ok, rendered = await tool.arun_with_status(arguments)
+        side_effect_unknown = bool(side_effect and not ok and tool_timed_out())
         await self._finish_event(
-            on_event, call, ok, rendered, started, side_effect=side_effect
+            on_event,
+            call,
+            ok,
+            rendered,
+            started,
+            side_effect=side_effect,
+            side_effect_unknown=side_effect_unknown,
         )
         return rendered
 
@@ -368,6 +376,7 @@ class AgentRunner:
         *,
         denied: bool = False,
         side_effect: bool = False,
+        side_effect_unknown: bool = False,
     ) -> None:
         preview = result
         if len(preview) > _EVENT_RESULT_CHARS:
@@ -381,6 +390,7 @@ class AgentRunner:
                 "ok": ok,
                 "denied": denied,
                 "side_effect": side_effect,
+                "side_effect_unknown": side_effect_unknown,
                 "result": preview,
                 "duration_ms": round((time.perf_counter() - started) * 1000, 1),
             },

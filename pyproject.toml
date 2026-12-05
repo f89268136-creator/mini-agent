@@ -3,13 +3,13 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "mini-agent"
+name = "workloom"
 dynamic = ["version"]
-description = "轻量异步 AI Agent 运行时：单命令启动、Web 首启配置、凭据存入系统钥匙串"
+description = "WorkLoom 知作工坊：单用户、本地优先的知识与任务工作台，支持 RAG 问答、ReAct 工具调用与 TodoList 多步骤任务"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
-keywords = ["ai", "agent", "chatbot", "llm"]
+keywords = ["local-first", "knowledge-base", "rag", "agent", "task-workbench", "llm"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -31,6 +31,8 @@ mem0 = ["mem0ai>=2.2,<3"]
 feishu = ["lark-oapi>=1.4,<2", "qrcode>=8,<9"]
 
 [project.scripts]
+workloom = "mini_agent.__main__:main"
+# 兼容旧入口；新用户请使用 workloom。
 mini-agent = "mini_agent.__main__:main"
 
 [tool.setuptools]

@@ -57,3 +57,7 @@ desktop.ini
 *.7z
 *.tar.gz
 eval_reports/
+
+# ---------- 基准产物 ----------
+benchmarks/.work/
+benchmarks/reports/

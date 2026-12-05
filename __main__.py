@@ -1,4 +1,4 @@
-"""命令行入口：``mini-agent``（也可 ``python -m mini_agent`` 或用 run.py）。
+"""命令行入口：``workloom``（也可 ``python -m mini_agent`` 或用 run.py）。
 
 默认（无参数）是"本机应用式启动"：先做预检，再启动配置中的
 Web/飞书/Echo 等渠道（CLI 仍留给 ``chat``）；首次运行落在设置页。
@@ -74,15 +74,15 @@ _FORCE_EXIT_SECONDS = 15.0
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="mini-agent",
-        description="mini_agent：面向生产的轻量异步 AI Agent 运行时",
+        prog="workloom",
+        description="WorkLoom 知作工坊：单用户、本地优先的知识与任务工作台",
         epilog=(
             "快速开始:\n"
-            "  mini-agent              # 启动配置中的渠道（含 Web）；首次运行进入设置页\n"
-            "  mini-agent feishu-login # 扫码连接飞书（自动创建应用、密钥入钥匙串）\n"
-            "  mini-agent login        # 终端向导：把密钥存入系统钥匙串\n"
-            "  mini-agent chat         # 终端对话\n"
-            "  mini-agent doctor       # 环境诊断\n"
+            "  workloom              # 启动配置中的渠道（含 Web）；首次运行进入设置页\n"
+            "  workloom feishu-login # 扫码连接飞书（自动创建应用、密钥入钥匙串）\n"
+            "  workloom login        # 终端向导：把密钥存入系统钥匙串\n"
+            "  workloom chat         # 终端对话\n"
+            "  workloom doctor       # 环境诊断\n"
             "\n"
             "首次配置只需一次：Web 设置页或 login 会把密钥存进系统钥匙串，\n"
             "配置文件只保存与默认值不同的项；之后每次启动都不再询问。\n"
@@ -178,7 +178,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="校验配置与渠道，打印生效配置和启用工具后退出",
     )
     parser.add_argument(
-        "--version", action="version", version=f"mini-agent {__version__}"
+        "--version", action="version", version=f"WorkLoom {__version__}"
     )
     return parser
 
@@ -280,7 +280,7 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigError as exc:
         _release_instance(instance_lock)
         print(f"配置错误: {exc}", file=sys.stderr)
-        print("提示: 运行 mini-agent doctor 查看完整诊断。", file=sys.stderr)
+        print("提示: 运行 workloom doctor 查看完整诊断。", file=sys.stderr)
         return 2
 
     setup_logging(config.log_level)
@@ -400,7 +400,7 @@ def _reuse_instance(
     """已在运行：只打开现有地址，不再启动第二个进程。"""
     base = instance.url.rstrip("/")
     print("=" * 64)
-    print(f"mini_agent {instance.version or __version__} 已在运行")
+    print(f"WorkLoom {instance.version or __version__} 已在运行")
     print(f"  地址:   {base}/")
     if instance.pid:
         print(f"  进程:   PID {instance.pid}")
@@ -424,12 +424,12 @@ def _interactive_blocker(report) -> str | None:
     if report.needs_repair:
         return (
             "；".join(report.errors)
-            + "。运行 mini-agent doctor 排查，或直接运行 mini-agent 打开修复页面"
+            + "。运行 workloom doctor 排查，或直接运行 workloom 打开修复页面"
         )
     try:
         report.config.validate_credentials()
     except MissingCredentialsError as exc:
-        return f"{exc}（运行 mini-agent 可打开 Web 设置页）"
+        return f"{exc}（运行 workloom 可打开 Web 设置页）"
     return None
 
 
@@ -498,7 +498,7 @@ def _run_init(
             )
         )
         print("之后启动会自动读取，不需要再重复输入模型和端点。")
-    print("配置文件只包含与默认值不同的项；密钥请运行 mini-agent login 存入系统钥匙串。")
+    print("配置文件只包含与默认值不同的项；密钥请运行 workloom login 存入系统钥匙串。")
     print("完整选项说明见 config.example.json。")
     print()
     _print_first_run_guide()
@@ -512,16 +512,16 @@ def _print_first_run_guide(stream=None) -> None:
     say("首次使用：只需要做一次配置，之后每次启动都直接进入对话")
     say()
     say("方式一（推荐）：本机 Web 设置页")
-    say("   mini-agent")
+    say("   workloom")
     say("   启动后会打印一个带一次性令牌的设置链接，并在浏览器里打开；")
     say("   选择服务商、填模型与密钥、测试连接后保存即可。")
     say()
     say("方式二：终端向导（适合服务器或不便开浏览器时）")
-    say("   mini-agent login")
+    say("   workloom login")
     say("   密钥存入系统钥匙串，不会写进配置文件，也不会出现在日志里。")
     say()
     say("本地模型无需密钥：在 login 里选 Ollama，或直接在设置页填端点。")
-    say("诊断：mini-agent doctor    配置与工具清单：python -m mini_agent --check")
+    say("诊断：workloom doctor    配置与工具清单：python -m mini_agent --check")
     say(
         f"已经生成过 {DEFAULT_CONFIG_FILENAME} 时不要重复 --init；"
         "直接编辑该文件，或用 --model/--base-url 临时覆盖。"
@@ -542,7 +542,7 @@ def _run_doctor(config: MiniConfig, config_report=None) -> int:
         print(f"[{level}] {label}: {detail}")
 
     print("=" * 64)
-    print(f"mini_agent {__version__} 环境诊断")
+    print(f"WorkLoom {__version__} 环境诊断")
     print("=" * 64)
 
     version = sys.version_info
@@ -851,14 +851,14 @@ def _run_login(config: MiniConfig, config_path: str | None) -> int:
     """终端凭据向导：密钥只进系统钥匙串，配置只写差异。"""
     if not sys.stdin.isatty():
         print(
-            "配置错误: login 需要交互终端。可改用 Web 设置页（直接运行 mini-agent），"
+            "配置错误: login 需要交互终端。可改用 Web 设置页（直接运行 workloom），"
             "或在 CI/容器里设置 OPENAI_API_KEY 环境变量。",
             file=sys.stderr,
         )
         return 2
 
     print("=" * 64)
-    print("mini_agent 凭据配置")
+    print("WorkLoom 凭据配置")
     print("  密钥只写入系统钥匙串；配置文件只保存与默认值不同的项。")
     print("=" * 64)
     for index, (label, base, _model) in enumerate(_LOGIN_PROVIDERS, 1):
@@ -931,9 +931,9 @@ def _run_login(config: MiniConfig, config_path: str | None) -> int:
             print(f"连接成功：{result.get('model', model)}")
         else:
             print(f"连接失败：{result.get('error', '未知错误')}")
-            print("配置已保存；可稍后运行 mini-agent 在设置页里修改。")
+            print("配置已保存；可稍后运行 workloom 在设置页里修改。")
 
-    print("完成。以后直接运行 mini-agent，不再询问。")
+    print("完成。以后直接运行 workloom，不再询问。")
     return 0
 
 
@@ -997,7 +997,7 @@ async def _run_web(
             set_quit(quit_from_ui)
 
         print("=" * 64)
-        print(f"mini_agent {__version__} 本机 Web")
+        print(f"WorkLoom {__version__} 本机 Web")
         print(f"  地址:   {base_url}/")
         if not ready:
             print(f"  设置:   {setup_url}")
@@ -1071,7 +1071,7 @@ async def _run_interactive(config, session_key: str) -> None:
     channels_text = ", ".join(bot.channels) if bot.channels else "(无)"
 
     print("=" * 64)
-    print(f"mini_agent {__version__}（输入 /help 查看命令，/exit 退出）")
+    print(f"WorkLoom {__version__}（输入 /help 查看命令，/exit 退出）")
     print(f"  模型:     {config.model}")
     print(f"  端点:     {config.api_base}")
     print(f"  密钥:     {_credential_status(config)}")

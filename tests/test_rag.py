@@ -14,7 +14,6 @@ from pathlib import Path
 from mini_agent.agent.tools.knowledge import (
     KnowledgeBase,
     _build_chunks,
-    _mmr_select,
     configure_knowledge_base,
     knowledge_delete,
     knowledge_ingest,
@@ -68,8 +67,6 @@ class RagConfigTests(unittest.TestCase):
         with self.assertRaises(ConfigError):
             MiniConfig(knowledge_lexical_weight=-0.1)
         with self.assertRaises(ConfigError):
-            MiniConfig(knowledge_mmr_lambda=2.0)
-        with self.assertRaises(ConfigError):
             MiniConfig(knowledge_dir="  ")
 
 
@@ -121,19 +118,22 @@ class PersistenceTests(unittest.TestCase):
         self.assertGreater(count, 0)
         self.assertGreater(asyncio.run(kb.ingest("附加备注：周五冻结发布。", source="notes.md")), 0)
 
-        index_file = self.index_dir / "index.jsonl"
+        index_file = self.index_dir / "index.sqlite3"
         self.assertTrue(index_file.exists())
-        lines = index_file.read_text(encoding="utf-8").splitlines()
-        self.assertEqual(len(lines), len(kb) + 1)
-        meta = json.loads(lines[0])
-        self.assertEqual(meta["type"], "meta")
-        self.assertEqual(meta["version"], 2)
-        self.assertEqual(meta["dims"], 64)
-        record = json.loads(lines[1])
-        self.assertNotIsInstance(record.get("vec"), list)
-        self.assertTrue(record.get("vec"))
-        self.assertGreaterEqual(record.get("start_line", 0), 1)
-        self.assertGreaterEqual(record.get("end_line", 0), record["start_line"])
+        import sqlite3
+
+        with sqlite3.connect(index_file) as conn:
+            total = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+            meta = dict(conn.execute("SELECT key, value FROM meta"))
+            first = conn.execute(
+                "SELECT vector, start_line, end_line FROM chunks ORDER BY rowid LIMIT 1"
+            ).fetchone()
+        conn.close()
+        self.assertEqual(total, len(kb))
+        self.assertEqual(int(meta["dims"]), 64)
+        self.assertTrue(first[0])
+        self.assertGreaterEqual(first[1], 1)
+        self.assertGreaterEqual(first[2], first[1])
 
         reloaded = self._kb()
         self.assertEqual(len(reloaded), len(kb))
@@ -181,7 +181,6 @@ class RetrievalTests(unittest.TestCase):
             "chunk_size": 80,
             "overlap": 10,
             "lexical_weight": 0.5,
-            "mmr_lambda": 0.7,
         }
         options.update(kwargs)
         return KnowledgeBase(HashingEmbedder(128), **options)
@@ -206,13 +205,6 @@ class RetrievalTests(unittest.TestCase):
         hits = asyncio.run(kb.search_hits("回滚版本", top_k=2))
         self.assertTrue(hits)
         self.assertTrue(kb.last_search_degraded)
-
-    def test_mmr_prefers_diverse_results(self) -> None:
-        candidates = [(0, 0.9), (1, 0.89), (2, 0.5)]
-        vectors = [[1.0, 0.0, 0.0], [0.999, 0.001, 0.0], [0.0, 0.0, 1.0]]
-        selected = _mmr_select(candidates, vectors, limit=2, lambda_=0.3)
-        self.assertEqual(selected, [0, 2])
-
 
 class IndexMigrationTests(unittest.TestCase):
     def test_changed_embedder_triggers_reindex(self) -> None:
@@ -266,7 +258,7 @@ class ToolTests(unittest.TestCase):
         self.assertIn("notes.md", listing)
         stats = knowledge_stats()
         self.assertIn("HashingEmbedder", stats)
-        self.assertIn("index.jsonl", stats)
+        self.assertIn("index.sqlite3", stats)
 
         deleted = knowledge_delete("notes.md")
         self.assertIn("已删除", deleted)
@@ -296,6 +288,30 @@ class ToolTests(unittest.TestCase):
         message = knowledge_ingest_dir("docs", recursive=True)
         self.assertIn("1/1", message)
         self.assertIn("deep/c.md", knowledge_list())
+
+
+class RrfFusionTests(unittest.TestCase):
+    def test_rrf_rewards_consensus_ranking(self) -> None:
+        from mini_agent.agent.tools.knowledge import _rrf_fuse
+
+        scores = _rrf_fuse([([3, 1, 2], 1.0), ([1, 2, 3], 1.0)], 10)
+        ordered = sorted(scores, key=lambda index: (-scores[index], index))
+        self.assertEqual(ordered, [1, 3, 2])
+        self.assertAlmostEqual(scores[1], 1 / 12 + 1 / 11, places=6)
+
+    def test_rrf_ignores_zero_weight_list(self) -> None:
+        from mini_agent.agent.tools.knowledge import _rrf_fuse
+
+        scores = _rrf_fuse([([1], 0.0), ([2], 1.0)], 60)
+        self.assertNotIn(1, scores)
+        self.assertEqual(set(scores), {2})
+
+    def test_rrf_rejects_unknown_fusion(self) -> None:
+        from mini_agent.agent.tools.knowledge import KnowledgeBase
+        from mini_agent.providers.embeddings import HashingEmbedder
+
+        with self.assertRaises(ValueError):
+            KnowledgeBase(HashingEmbedder(32), fusion="bogus")
 
 
 if __name__ == "__main__":

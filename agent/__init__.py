@@ -12,6 +12,7 @@
 """
 
 from .commands import Command, CommandContext, CommandRegistry
+from .checkpoint import CheckpointRecord, CheckpointStore, RunCheckpoint, current_checkpoint
 from .request import RequestContext, current_request_context, request_scope
 from .runner import AgentRunner
 from .loop import AgentLoop
@@ -31,6 +32,10 @@ __all__ = [
     "Agent",
     "AgentLoop",
     "AgentRunner",
+    "CheckpointRecord",
+    "CheckpointStore",
+    "RunCheckpoint",
+    "current_checkpoint",
     "Command",
     "CommandContext",
     "CommandRegistry",

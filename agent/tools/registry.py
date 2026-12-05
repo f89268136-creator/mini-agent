@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Callable
 
@@ -45,6 +46,20 @@ MAX_TOOL_OUTPUT_CHARS = 100_000
 # 单个同步工具的执行上限（秒），0 表示不限；MiniBot 启动时按配置覆盖。
 # 注意：同步工具跑在工作线程里，超时只能放弃等待，无法真正终止线程。
 _TOOL_TIMEOUT: float = 0.0
+
+
+class ToolTimeoutError(RuntimeError):
+    """同步工具等待超时；线程可能仍在运行，副作用状态未知。"""
+
+
+_TOOL_TIMEOUT_FLAG: ContextVar[bool] = ContextVar(
+    "mini_agent_tool_timeout", default=False
+)
+
+
+def tool_timed_out() -> bool:
+    """当前工具调用是否因超时被放弃等待（副作用可能仍在继续）。"""
+    return _TOOL_TIMEOUT_FLAG.get()
 
 
 @dataclass
@@ -101,6 +116,7 @@ class Tool:
         with observation(
             f"tool.{self.name}", as_type="tool", input=arguments
         ) as span:
+            _TOOL_TIMEOUT_FLAG.set(False)
             started = time.perf_counter()
             try:
                 if self.is_async:
@@ -119,6 +135,7 @@ class Tool:
                 )
                 return True, rendered
             except Exception as exc:  # CancelledError 属于 BaseException，不会被吞掉
+                _TOOL_TIMEOUT_FLAG.set(isinstance(exc, ToolTimeoutError))
                 message = self._error(exc)
                 span.update(output=message, level="ERROR")
                 record_tool_call(
@@ -139,7 +156,7 @@ class Tool:
         try:
             return await asyncio.wait_for(call, timeout=timeout)
         except asyncio.TimeoutError as exc:
-            raise RuntimeError(
+            raise ToolTimeoutError(
                 f"工具执行超时（超过 {timeout:g} 秒）；"
                 "同步工具可能仍在后台线程中运行，副作用未必已停止"
             ) from exc

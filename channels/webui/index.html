@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
-<title>mini_agent</title>
+<title>WorkLoom 知作工坊</title>
 <style>
   :root {
     --bg: #080d13;
@@ -507,7 +507,7 @@
     <div class="brand">
       <div class="logo">m</div>
       <div>
-        <div class="brand-name">mini_agent</div>
+        <div class="brand-name">WorkLoom 知作工坊</div>
         <div class="brand-sub" id="brandSub">轻量异步 Agent</div>
       </div>
     </div>
@@ -596,7 +596,7 @@
 <div class="quit-screen" id="quitScreen" hidden>
   <div class="logo">m</div>
   <h2 id="quitTitle">服务已退出</h2>
-  <p id="quitText">可以关闭此页面；下次运行 <code>mini-agent</code> 会重新打开。<br />会话、记忆与任务清单都已保存在本机。</p>
+  <p id="quitText">可以关闭此页面；下次运行 <code>workloom</code> 会重新打开。<br />会话、记忆与任务清单都已保存在本机。</p>
 </div>
 
 <div class="modal" id="settingsModal" hidden>
@@ -1115,7 +1115,7 @@
     const metaRow = document.createElement("div");
     metaRow.className = "meta";
     const model = document.createElement("span");
-    model.textContent = "mini_agent";
+    model.textContent = "WorkLoom 知作工坊";
     const time = document.createElement("span");
     time.textContent = new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
     const copy = document.createElement("button");
@@ -2432,7 +2432,7 @@
     const done = stateName === "done";
     $("quitTitle").textContent = done ? "服务已退出" : "正在退出…";
     $("quitText").innerHTML = done
-      ? "可以关闭此页面；下次运行 <code>mini-agent</code> 会重新打开。<br />会话、记忆与任务清单都已保存在本机。"
+      ? "可以关闭此页面；下次运行 <code>workloom</code> 会重新打开。<br />会话、记忆与任务清单都已保存在本机。"
       : "正在结束会话并关闭后台服务，请稍候。";
     els.conn.className = "conn";
     const label = els.conn.querySelector("span");

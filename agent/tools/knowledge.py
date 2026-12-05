@@ -10,7 +10,6 @@
   首次检索时按当前模型重建，避免"维度相同但向量空间不同"的静默错配。
 - **混合检索**：BM25 关键词分 + 余弦向量分加权融合，兼顾专有名词与语义相似；
   嵌入服务不可用时自动退化为纯关键词检索。
-- **MMR 重排**：在相关性之外惩罚与已选片段过于相似的候选，减少重复段落。
 - **索引管理**：按来源删除、目录批量摄入、来源/片段统计。
 
 线程模型：工具是同步函数，由 runner 丢进工作线程，因此这里用 ``threading.RLock``
@@ -28,6 +27,7 @@ import logging
 import math
 import os
 import re
+import sqlite3
 import struct
 import tempfile
 import threading
@@ -38,6 +38,12 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
+
+try:  # 可选加速：有 numpy 时向量检索走矩阵乘法，否则退回余弦循环
+    import numpy as np
+except ImportError:  # pragma: no cover - 默认环境通常有 numpy
+    np = None
 
 from ...providers.embeddings import Embedder, embedder_from_env
 from .policy import resolve_workspace_path, workspace_root
@@ -49,6 +55,7 @@ _MAX_INGEST_CHARS = 2_000_000
 _MAX_TOP_K = 20
 _MAX_DIR_FILES = 200
 _INDEX_FILENAME = "index.jsonl"
+_DB_FILENAME = "index.sqlite3"
 _INDEX_VERSION = 2
 
 _TEXT_SUFFIXES = frozenset(
@@ -84,6 +91,7 @@ _HEADING_RE = re.compile(r"^#{1,6}\s+\S")
 _SENTENCE_RE = re.compile(r"(?<=[。！？!?；;])\s*|(?<=\.)\s+")
 _WORD_RE = re.compile(r"[a-z0-9_]+")
 _CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
+_EXACT_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.:/-]{2,}|\d+(?:\.\d+)?")
 
 
 @dataclass(slots=True)
@@ -347,36 +355,57 @@ def _bm25_scores(
     query_tokens: list[str],
     counters: list[Counter[str]],
     lengths: list[int],
+    postings: dict[str, list[tuple[int, int]]] | None = None,
 ) -> dict[int, float]:
-    """轻量 BM25：只看查询词，文档频率在本次检索时现算。"""
+    """轻量 BM25：只看查询词，文档频率在本次检索时现算。
+
+    传入 ``postings`` 时只遍历包含查询词的文档（倒排索引快路径），避免
+    SciFact 这类上万片段语料上的全量扫描；不传则保持旧的逐文档实现。
+    """
     unique = list(dict.fromkeys(query_tokens))
     if not unique or not counters:
         return {}
 
     total = len(counters)
     average_length = sum(lengths) / total or 1.0
-    document_frequency = {
-        token: sum(1 for counter in counters if token in counter) for token in unique
-    }
     k1, b = 1.5, 0.75
-
     scores: dict[int, float] = {}
-    for index, counter in enumerate(counters):
-        length = lengths[index] or 1
-        score = 0.0
+
+    if postings is not None:
         for token in unique:
-            frequency = counter.get(token, 0)
-            if not frequency:
+            entries = postings.get(token, [])
+            if not entries:
                 continue
+            document_frequency = len(entries)
             idf = math.log(
-                1.0 + (total - document_frequency[token] + 0.5)
-                / (document_frequency[token] + 0.5)
+                1.0 + (total - document_frequency + 0.5)
+                / (document_frequency + 0.5)
             )
-            score += idf * (
-                frequency * (k1 + 1)
-            ) / (frequency + k1 * (1 - b + b * length / average_length))
-        if score > 0:
-            scores[index] = score
+            for index, frequency in entries:
+                length = lengths[index] or 1
+                scores[index] = scores.get(index, 0.0) + idf * (
+                    frequency * (k1 + 1)
+                ) / (frequency + k1 * (1 - b + b * length / average_length))
+    else:
+        document_frequency = {
+            token: sum(1 for counter in counters if token in counter) for token in unique
+        }
+        for index, counter in enumerate(counters):
+            length = lengths[index] or 1
+            score = 0.0
+            for token in unique:
+                frequency = counter.get(token, 0)
+                if not frequency:
+                    continue
+                idf = math.log(
+                    1.0 + (total - document_frequency[token] + 0.5)
+                    / (document_frequency[token] + 0.5)
+                )
+                score += idf * (
+                    frequency * (k1 + 1)
+                ) / (frequency + k1 * (1 - b + b * length / average_length))
+            if score > 0:
+                scores[index] = score
 
     if scores:
         maximum = max(scores.values())
@@ -385,38 +414,116 @@ def _bm25_scores(
     return scores
 
 
-def _mmr_select(
-    candidates: list[tuple[int, float]],
-    vectors: list[list[float]],
-    limit: int,
-    lambda_: float,
-) -> list[int]:
-    """Maximal Marginal Relevance：相关性高且彼此不重复的片段优先。"""
-    remaining = sorted(candidates, key=lambda item: item[1], reverse=True)
-    selected: list[int] = []
-    while remaining and len(selected) < limit:
-        if not selected:
-            index, _score = remaining.pop(0)
-        else:
-            best_position = 0
-            best_value = float("-inf")
-            for position, (index, relevance) in enumerate(remaining):
-                redundancy = 0.0
-                vector = vectors[index] if index < len(vectors) else []
-                if vector:
-                    for chosen in selected:
-                        chosen_vector = vectors[chosen] if chosen < len(vectors) else []
-                        if chosen_vector:
-                            redundancy = max(
-                                redundancy, cosine_similarity(vector, chosen_vector)
-                            )
-                value = lambda_ * relevance - (1.0 - lambda_) * redundancy
-                if value > best_value:
-                    best_value = value
-                    best_position = position
-            index, _score = remaining.pop(best_position)
-        selected.append(index)
-    return selected
+def _exact_scores(
+    query: str,
+    chunks: list[_Chunk],
+    postings: dict[str, list[tuple[int, int]]] | None = None,
+    heading_postings: dict[str, list[tuple[int, int]]] | None = None,
+) -> dict[int, float]:
+    """精确词/标识符通道：只奖励 query 片段或代码/数字标识符的原样命中。
+
+    有倒排索引时只在包含相关 token 的候选 chunk 上做短语校验，避免全量扫描。
+    """
+    normalized = (query or "").strip().lower()
+    if not normalized:
+        return {}
+    tokens = [
+        token
+        for token in _EXACT_TOKEN_RE.findall(query)
+        if any(char.isdigit() for char in token)
+        or "_" in token
+        or "-" in token
+        or any(char.isupper() for char in token)
+    ]
+    if not tokens:
+        return {}
+    candidate_indices: set[int] = set()
+    if postings is not None or heading_postings is not None:
+        for token in tokens:
+            lowered = token.lower()
+            if postings is not None:
+                candidate_indices.update(index for index, _freq in postings.get(lowered, []))
+            if heading_postings is not None:
+                candidate_indices.update(
+                    index for index, _freq in heading_postings.get(lowered, [])
+                )
+    else:
+        candidate_indices = set(range(len(chunks)))
+    scores: dict[int, float] = {}
+    for index in candidate_indices:
+        if index >= len(chunks):
+            continue
+        chunk = chunks[index]
+        haystack = f"{chunk.heading}\n{chunk.text}".lower()
+        score = 0.0
+        if normalized in haystack:
+            score += 2.0
+        for token in tokens:
+            if token.lower() in haystack:
+                score += 0.5
+        if score > 0:
+            scores[index] = score
+    if scores:
+        maximum = max(scores.values())
+        if maximum > 0:
+            scores = {index: value / maximum for index, value in scores.items()}
+    return scores
+
+
+def _rrf_fuse(
+    ranked_lists: list[tuple[list[int], float]], k: int
+) -> dict[int, float]:
+    """Reciprocal Rank Fusion：对多路召回排名做加权倒数融合。
+
+    ``score(d) = Σ_r weight_r / (k + rank_r(d))``；只出现在某一路的文档也能
+    拿到对应贡献，rank 从 1 开始。k 越大，排名差异越平缓（常用 60）。
+    """
+    scores: dict[int, float] = {}
+    for ranked, weight in ranked_lists:
+        if weight <= 0:
+            continue
+        for rank, index in enumerate(ranked, 1):
+            scores[index] = scores.get(index, 0.0) + weight / (k + rank)
+    return scores
+
+
+def _top_by_score(candidates: list[tuple[int, float]], limit: int) -> list[int]:
+    """按分数取前 limit 个；分数相同用下标保证确定性。"""
+    ordered = sorted(candidates, key=lambda item: (-item[1], item[0]))
+    return [index for index, _score in ordered[:limit]]
+
+
+class CrossEncoderReranker:
+    """可选的 Cross-Encoder 重排器；未安装 sentence-transformers 时自动跳过。"""
+
+    def __init__(self, model_name: str = "BAAI/bge-reranker-v2-m3") -> None:
+        self.model_name = model_name
+        self._model: Any = None
+        self._load_failed = False
+
+    def _load(self) -> Any:
+        if self._model is not None or self._load_failed:
+            return self._model
+        try:
+            from sentence_transformers import CrossEncoder
+
+            self._model = CrossEncoder(self.model_name)
+        except Exception as exc:  # noqa: BLE001 - 可选依赖，缺失时退化
+            self._load_failed = True
+            logger.warning("Cross-Encoder 不可用，跳过重排：%s", exc)
+        return self._model
+
+    def rerank(self, query: str, hits: list[SearchHit], top_n: int) -> list[SearchHit]:
+        model = self._load()
+        if model is None or not hits:
+            return hits[:top_n] if top_n > 0 else hits
+        try:
+            scores = model.predict([(query, hit.text) for hit in hits])
+        except Exception:  # noqa: BLE001 - 重排失败不影响基础检索
+            logger.warning("Cross-Encoder 重排失败，保留融合顺序", exc_info=True)
+            return hits[:top_n] if top_n > 0 else hits
+        ordered = sorted(zip(hits, scores), key=lambda item: float(item[1]), reverse=True)
+        return [hit for hit, _score in ordered[:top_n]]
 
 
 # ----------------------------------------------------------------------
@@ -439,6 +546,115 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _vector_to_blob(vector: list[float]) -> bytes:
+    return struct.pack(f"<{len(vector)}f", *vector)
+
+
+def _blob_to_vector(raw: bytes) -> list[float]:
+    if not raw:
+        return []
+    if len(raw) % 4:
+        raise ValueError("向量 blob 长度不是 4 的倍数")
+    return list(struct.unpack(f"<{len(raw) // 4}f", raw))
+
+
+def _write_sqlite(path: Path, meta: dict[str, Any], chunks: list[_Chunk]) -> None:
+    """用 SQLite 事务整体替换索引；chunks + FTS5 + 向量 BLOB。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path)
+    try:
+        with conn:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS chunks ("
+                "id TEXT PRIMARY KEY, source TEXT NOT NULL, heading TEXT, text TEXT NOT NULL, "
+                "position INTEGER NOT NULL, start_line INTEGER, end_line INTEGER, "
+                "ingested_at TEXT, vector BLOB)"
+            )
+            try:
+                conn.execute(
+                    "CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5("
+                    "id UNINDEXED, source UNINDEXED, heading, text)"
+                )
+                conn.execute("DELETE FROM chunks_fts")
+            except sqlite3.OperationalError:
+                logger.warning("SQLite FTS5 不可用，仅使用 chunks 表")
+            conn.execute("DELETE FROM chunks")
+            rows = [
+                (
+                    chunk.id,
+                    chunk.source,
+                    chunk.heading,
+                    chunk.text,
+                    chunk.position,
+                    chunk.start_line,
+                    chunk.end_line,
+                    chunk.ingested_at,
+                    _vector_to_blob(chunk.vector) if chunk.vector else None,
+                )
+                for chunk in chunks
+            ]
+            conn.executemany(
+                "INSERT INTO chunks "
+                "(id, source, heading, text, position, start_line, end_line, ingested_at, vector) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+            try:
+                conn.executemany(
+                    "INSERT INTO chunks_fts (id, source, heading, text) VALUES (?, ?, ?, ?)",
+                    [(row[0], row[1], row[2], row[3]) for row in rows],
+                )
+            except sqlite3.OperationalError:
+                pass
+            conn.execute("DELETE FROM meta")
+            conn.executemany(
+                "INSERT INTO meta (key, value) VALUES (?, ?)",
+                [(str(key), json.dumps(value, ensure_ascii=False)) for key, value in meta.items()],
+            )
+    finally:
+        conn.close()
+
+
+def _read_sqlite(path: Path) -> tuple[dict[str, Any], list[_Chunk]]:
+    if not path.exists():
+        return {}, []
+    conn = sqlite3.connect(path)
+    try:
+        conn.row_factory = sqlite3.Row
+        meta: dict[str, Any] = {}
+        try:
+            for row in conn.execute("SELECT key, value FROM meta"):
+                try:
+                    meta[str(row["key"])] = json.loads(str(row["value"]))
+                except (TypeError, ValueError):
+                    meta[str(row["key"])] = str(row["value"])
+            rows = list(conn.execute("SELECT * FROM chunks ORDER BY rowid"))
+        except sqlite3.OperationalError:
+            return {}, []
+        chunks: list[_Chunk] = []
+        for row in rows:
+            raw = row["vector"]
+            chunks.append(
+                _Chunk(
+                    id=str(row["id"]),
+                    source=str(row["source"] or ""),
+                    text=str(row["text"] or ""),
+                    heading=str(row["heading"] or ""),
+                    position=int(row["position"] or 0),
+                    start_line=int(row["start_line"] or 0),
+                    end_line=int(row["end_line"] or 0),
+                    ingested_at=str(row["ingested_at"] or ""),
+                    vector=_blob_to_vector(raw) if raw else [],
+                )
+            )
+        return meta, chunks
+    finally:
+        conn.close()
+
+
 class KnowledgeBase:
     """线程安全的片段索引：切块、嵌入、持久化、混合检索。"""
 
@@ -451,8 +667,15 @@ class KnowledgeBase:
         index_dir: str | os.PathLike[str] | None = None,
         min_score: float = 0.0,
         lexical_weight: float = 0.35,
-        mmr_lambda: float = 0.7,
+        heading_weight: float = 0.0,
+        exact_weight: float = 0.0,
         default_top_k: int = 4,
+        fusion: str = "weighted",
+        candidate_pool: int = 100,
+        rrf_k: int = 60,
+        reranker: Any = None,
+        rerank_top_n: int = 0,
+        dedupe_documents: bool = False,
     ):
         if chunk_size < 1:
             raise ValueError("chunk_size 必须 >= 1")
@@ -462,27 +685,54 @@ class KnowledgeBase:
             raise ValueError("min_score 必须在 0..1 之间")
         if not 0 <= lexical_weight <= 1:
             raise ValueError("lexical_weight 必须在 0..1 之间")
-        if not 0 <= mmr_lambda <= 1:
-            raise ValueError("mmr_lambda 必须在 0..1 之间")
+        if not 0 <= heading_weight <= 1:
+            raise ValueError("heading_weight 必须在 0..1 之间")
+        if not 0 <= exact_weight <= 1:
+            raise ValueError("exact_weight 必须在 0..1 之间")
+        if lexical_weight + heading_weight + exact_weight > 1.0001:
+            raise ValueError("lexical_weight + heading_weight + exact_weight 不能超过 1")
         if default_top_k < 1:
             raise ValueError("default_top_k 必须 >= 1")
+        if fusion not in ("weighted", "rrf"):
+            raise ValueError("fusion 必须是 weighted 或 rrf")
+        if candidate_pool < 1:
+            raise ValueError("candidate_pool 必须 >= 1")
+        if rrf_k < 1:
+            raise ValueError("rrf_k 必须 >= 1")
+        if rerank_top_n < 0:
+            raise ValueError("rerank_top_n 必须 >= 0")
 
         self.embedder = embedder
         self.chunk_size = chunk_size
         self.overlap = overlap
         self.min_score = float(min_score)
         self.lexical_weight = float(lexical_weight)
-        self.mmr_lambda = float(mmr_lambda)
+        self.heading_weight = float(heading_weight)
+        self.exact_weight = float(exact_weight)
         self.default_top_k = int(default_top_k)
+        self.fusion = fusion
+        self.candidate_pool = int(candidate_pool)
+        self.rrf_k = int(rrf_k)
+        self.reranker = reranker
+        self.rerank_top_n = int(rerank_top_n)
+        self.dedupe_documents = bool(dedupe_documents)
 
         self.index_path = (
             Path(index_dir).expanduser() / _INDEX_FILENAME if index_dir else None
+        )
+        self.db_path = (
+            Path(index_dir).expanduser() / _DB_FILENAME if index_dir else None
         )
         self._lock = threading.RLock()
         self._write_lock = threading.Lock()
         self._chunks: list[_Chunk] = []
         self._counters: list[Counter[str]] = []
         self._lengths: list[int] = []
+        self._postings: dict[str, list[tuple[int, int]]] = {}
+        self._heading_counters: list[Counter[str]] = []
+        self._heading_lengths: list[int] = []
+        self._heading_postings: dict[str, list[tuple[int, int]]] = {}
+        self._vector_matrix: Any = None
         self._dims: int | None = None
         self._needs_reindex = False
         self.last_search_degraded = False
@@ -500,6 +750,32 @@ class KnowledgeBase:
     # ------------------------------------------------------------------
     # 摄入与写入
     # ------------------------------------------------------------------
+    async def _embed_texts(self, texts: list[str]) -> list[list[float]]:
+        """按 embedder 的 batch 上限分批嵌入（DashScope 单批最多 10 条）。"""
+        if not texts:
+            return []
+        inner = getattr(self.embedder, "inner", self.embedder)
+        is_openai = type(inner).__name__ == "OpenAICompatEmbedder"
+        batch_size = 10 if is_openai else 64
+        batches = [texts[i : i + batch_size] for i in range(0, len(texts), batch_size)]
+        if is_openai and len(batches) > 1:
+            # 真实 embedding 端点通常可承受少量并发；串行 800+ 批太慢。
+            semaphore = asyncio.Semaphore(4)
+
+            async def run(batch: list[str]):
+                async with semaphore:
+                    return await self.embedder.embed(batch)
+
+            chunks = await asyncio.gather(*(run(batch) for batch in batches))
+            vectors: list[list[float]] = []
+            for chunk in chunks:
+                vectors.extend(chunk)
+            return vectors
+        vectors = []
+        for batch in batches:
+            vectors.extend(await self.embedder.embed(batch))
+        return vectors
+
     async def ingest(
         self, text: str, source: str = "", *, replace_source: bool = False
     ) -> int:
@@ -524,7 +800,7 @@ class KnowledgeBase:
             seen.add(digest)
             selected.append((piece, heading, position, start_line, end_line))
 
-        vectors = await self.embedder.embed([piece for piece, *_rest in selected])
+        vectors = await self._embed_texts([piece for piece, *_rest in selected])
         if len(vectors) != len(selected):
             raise RuntimeError(
                 f"嵌入结果数量不匹配：输入 {len(selected)} 段，返回 {len(vectors)} 个向量"
@@ -570,6 +846,82 @@ class KnowledgeBase:
         await self._persist()
         return len(selected)
 
+    async def ingest_documents(
+        self,
+        documents: list[tuple[str, str]],
+        *,
+        replace_source: bool = True,
+    ) -> int:
+        """批量摄入 ``(source, text)``；切块/嵌入/写盘各做一次。
+
+        真实评测集（如 BEIR）通常有几千篇文档；逐篇 ``ingest`` 会导致索引被
+        反复全量重写。这里把所有文档先切块、分批嵌入，再一次性追加并持久化。
+        """
+        prepared: list[tuple[str, str, str, int, int]] = []
+        sources: set[str] = set()
+        for raw_source, text in documents:
+            source = (raw_source or "").strip()
+            sources.add(source)
+            seen: set[str] = set()
+            for piece, heading, _position, start_line, end_line in _build_chunks(
+                text, self.chunk_size, self.overlap
+            ):
+                digest = hashlib.sha1(piece.encode("utf-8")).hexdigest()
+                if digest in seen:
+                    continue
+                seen.add(digest)
+                prepared.append((source, piece, heading, start_line, end_line))
+        if not prepared:
+            if replace_source:
+                for source in sources:
+                    await self.delete_source(source)
+            return 0
+
+        vectors = await self._embed_texts([piece for _, piece, *_ in prepared])
+        if len(vectors) != len(prepared):
+            raise RuntimeError(
+                f"嵌入结果数量不匹配：输入 {len(prepared)} 段，返回 {len(vectors)} 个向量"
+            )
+        dims = {len(vector) for vector in vectors if vector}
+        if len(dims) > 1:
+            raise RuntimeError("同一次嵌入返回了不同维度的向量，请检查嵌入服务")
+        new_dims = dims.pop() if dims else 0
+
+        with self._lock:
+            if self._dims and new_dims and new_dims != self._dims:
+                raise RuntimeError(
+                    f"嵌入维度不一致：知识库为 {self._dims} 维，本次为 {new_dims} 维。"
+                    f"请删除索引文件 {self.index_path}，或清空知识库后重新摄入。"
+                )
+            if replace_source:
+                for source in sources:
+                    self._remove_source_locked(source)
+            base_position = len(self._chunks)
+            now = _now_iso()
+            for offset, ((source, piece, heading, start_line, end_line), vector) in enumerate(
+                zip(prepared, vectors)
+            ):
+                chunk = _Chunk(
+                    id=hashlib.sha1(
+                        f"{source}|{base_position + offset}|{piece}".encode("utf-8")
+                    ).hexdigest()[:16],
+                    source=source,
+                    text=piece,
+                    heading=heading,
+                    position=base_position + offset,
+                    start_line=start_line,
+                    end_line=end_line,
+                    ingested_at=now,
+                    vector=list(vector),
+                )
+                self._chunks.append(chunk)
+                self._index_chunk_locked(chunk)
+            if new_dims:
+                self._dims = new_dims
+
+        await self._persist()
+        return len(prepared)
+
     async def delete_source(self, source: str) -> int:
         """删除某个来源的全部片段，返回删除数量。"""
         source = (source or "").strip()
@@ -586,6 +938,11 @@ class KnowledgeBase:
             self._chunks.clear()
             self._counters.clear()
             self._lengths.clear()
+            self._postings.clear()
+            self._heading_counters.clear()
+            self._heading_lengths.clear()
+            self._heading_postings.clear()
+            self._vector_matrix = None
             self._dims = None
             self._needs_reindex = False
         await self._persist()
@@ -606,21 +963,63 @@ class KnowledgeBase:
         return removed
 
     def _index_chunk_locked(self, chunk: _Chunk) -> None:
+        self._vector_matrix = None
         counter = Counter(_tokenize(chunk.text))
+        heading_counter = Counter(_tokenize(chunk.heading))
+        index = len(self._counters)
         self._counters.append(counter)
         self._lengths.append(sum(counter.values()))
+        self._heading_counters.append(heading_counter)
+        self._heading_lengths.append(sum(heading_counter.values()))
+        for token, frequency in counter.items():
+            self._postings.setdefault(token, []).append((index, frequency))
+        for token, frequency in heading_counter.items():
+            self._heading_postings.setdefault(token, []).append((index, frequency))
 
     def _rebuild_lexical_locked(self) -> None:
+        self._vector_matrix = None
         self._counters = [Counter(_tokenize(chunk.text)) for chunk in self._chunks]
         self._lengths = [sum(counter.values()) for counter in self._counters]
+        self._postings = {}
+        self._heading_counters = [Counter(_tokenize(chunk.heading)) for chunk in self._chunks]
+        self._heading_lengths = [sum(counter.values()) for counter in self._heading_counters]
+        self._heading_postings = {}
+        for index, counter in enumerate(self._counters):
+            for token, frequency in counter.items():
+                self._postings.setdefault(token, []).append((index, frequency))
+        for index, counter in enumerate(self._heading_counters):
+            for token, frequency in counter.items():
+                self._heading_postings.setdefault(token, []).append((index, frequency))
 
     # ------------------------------------------------------------------
     # 检索
     # ------------------------------------------------------------------
+    def _get_vector_matrix(self) -> Any:
+        """返回 L2 归一化后的 chunk 向量矩阵（numpy 可用时）。"""
+        if np is None:
+            return None
+        with self._lock:
+            if self._vector_matrix is not None:
+                return self._vector_matrix
+            if not self._chunks:
+                return None
+            vectors = [chunk.vector for chunk in self._chunks]
+            if any(not vector for vector in vectors):
+                return None
+            matrix = np.asarray(vectors, dtype=np.float32)
+            norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+            norms[norms == 0] = 1.0
+            self._vector_matrix = matrix / norms
+            return self._vector_matrix
+
     async def search_hits(
-        self, query: str, top_k: int | None = None
+        self,
+        query: str,
+        top_k: int | None = None,
+        *,
+        query_vector: list[float] | None = None,
     ) -> list[SearchHit]:
-        """混合检索 + MMR 重排，返回带标题/序号的检索结果。"""
+        """混合检索（加权融合或 RRF），返回带标题/序号的检索结果。"""
         query = (query or "").strip()
         if not query:
             return []
@@ -649,12 +1048,23 @@ class KnowledgeBase:
             start_lines = [chunk.start_line for chunk in self._chunks]
             end_lines = [chunk.end_line for chunk in self._chunks]
             chunk_ids = [chunk.id for chunk in self._chunks]
-            vectors = [list(chunk.vector) for chunk in self._chunks]
+            chunks_snapshot = list(self._chunks)
+            vectors = (
+                [list(chunk.vector) for chunk in self._chunks]
+                if np is None
+                else []
+            )
             counters = list(self._counters)
             lengths = list(self._lengths)
+            postings = dict(self._postings)
+            heading_counters = list(self._heading_counters)
+            heading_lengths = list(self._heading_lengths)
+            heading_postings = dict(self._heading_postings)
 
-        query_vector: list[float] | None = None
-        if self.lexical_weight < 1.0:
+        dense_weight = max(
+            0.0, 1.0 - self.lexical_weight - self.heading_weight - self.exact_weight
+        )
+        if dense_weight > 0 and query_vector is None:
             try:
                 embedded = await self.embedder.embed([query])
                 if embedded:
@@ -667,37 +1077,90 @@ class KnowledgeBase:
 
         # 运行期换嵌入器（维度随之变化）时，旧向量不能与新查询向量比较。
         if query_vector is not None:
-            known_dims = {len(vector) for vector in vectors if vector}
+            known_dims = {len(chunk.vector) for chunk in chunks_snapshot if chunk.vector}
             if known_dims and known_dims != {len(query_vector)}:
                 query_vector = None
                 self.last_search_degraded = True
-
-        lexical_weight = self.lexical_weight
         if query_vector is None:
-            lexical_weight = 1.0 if lexical_weight > 0 else 0.0
-        vector_weight = 1.0 - lexical_weight
+            dense_weight = 0.0
 
-        lexical_scores = _bm25_scores(_tokenize(query), counters, lengths)
-        candidates: list[tuple[int, float]] = []
-        for index in range(len(texts)):
-            vector_score = 0.0
-            if query_vector is not None and vectors[index]:
-                vector_score = max(
-                    0.0, cosine_similarity(query_vector, vectors[index])
+        lexical_scores = _bm25_scores(
+            _tokenize(query), counters, lengths, postings
+        )
+        heading_scores = _bm25_scores(
+            _tokenize(query), heading_counters, heading_lengths, heading_postings
+        )
+        exact_scores = _exact_scores(query, chunks_snapshot, postings, heading_postings)
+        vector_scores: dict[int, float] = {}
+        if query_vector is not None:
+            matrix = self._get_vector_matrix()
+            if matrix is not None and len(matrix) == len(texts):
+                query_array = np.asarray(query_vector, dtype=np.float32)
+                norm = float(np.linalg.norm(query_array)) or 1.0
+                query_array = query_array / norm
+                for index, score in enumerate((matrix @ query_array).tolist()):
+                    score = max(0.0, float(score))
+                    if score > 0:
+                        vector_scores[index] = score
+            else:
+                for index in range(len(texts)):
+                    vector = chunks_snapshot[index].vector
+                    if vector:
+                        score = max(0.0, cosine_similarity(query_vector, vector))
+                        if score > 0:
+                            vector_scores[index] = score
+
+        active_channels = [
+            (lexical_scores, self.lexical_weight),
+            (heading_scores, self.heading_weight),
+            (exact_scores, self.exact_weight),
+            (vector_scores, dense_weight),
+        ]
+        active_channels = [
+            (scores, weight)
+            for scores, weight in active_channels
+            if weight > 0 and scores
+        ]
+        total_weight = sum(weight for _scores, weight in active_channels)
+        if not active_channels or total_weight <= 0:
+            return []
+        # 某一路不可用时按剩余权重归一化，避免整体分数被压低。
+        active_channels = [
+            (scores, weight / total_weight) for scores, weight in active_channels
+        ]
+
+        if self.fusion == "rrf":
+            ranked_lists: list[tuple[list[int], float]] = []
+            for scores, weight in active_channels:
+                ranked = [
+                    index
+                    for index, _score in sorted(
+                        scores.items(), key=lambda item: (-item[1], item[0])
+                    )[: self.candidate_pool]
+                ]
+                if ranked:
+                    ranked_lists.append((ranked, weight))
+            fused = _rrf_fuse(ranked_lists, self.rrf_k)
+            candidates = sorted(fused.items(), key=lambda item: (-item[1], item[0]))
+        else:
+            candidates = []
+            for index in range(len(texts)):
+                score = sum(
+                    weight * scores.get(index, 0.0)
+                    for scores, weight in active_channels
                 )
-            score = (
-                lexical_weight * lexical_scores.get(index, 0.0)
-                + vector_weight * vector_score
-            )
-            if score > 0 and score >= self.min_score:
-                candidates.append((index, score))
+                if score > 0 and score >= self.min_score:
+                    candidates.append((index, score))
 
         if not candidates:
             return []
 
-        selected = _mmr_select(candidates, vectors, limit, self.mmr_lambda)
+        pool_limit = limit
+        if self.reranker is not None and self.rerank_top_n > 0:
+            pool_limit = max(limit, min(self.candidate_pool, 50))
+        selected = _top_by_score(candidates, pool_limit)
         scores = dict(candidates)
-        return [
+        hits = [
             SearchHit(
                 text=texts[index],
                 source=sources[index],
@@ -710,6 +1173,19 @@ class KnowledgeBase:
             )
             for index in selected
         ]
+        if self.dedupe_documents:
+            seen_sources: set[str] = set()
+            deduped: list[SearchHit] = []
+            for hit in hits:
+                key = hit.source or hit.chunk_id
+                if key in seen_sources:
+                    continue
+                seen_sources.add(key)
+                deduped.append(hit)
+            hits = deduped
+        if self.reranker is not None and self.rerank_top_n > 0:
+            hits = self.reranker.rerank(query, hits, self.rerank_top_n)
+        return hits[:limit]
 
     async def ensure_vectors(self) -> int:
         """为缺少向量的片段补算嵌入（索引迁移/换模型/降级恢复时使用）。"""
@@ -722,7 +1198,7 @@ class KnowledgeBase:
                 self._needs_reindex = False
             return 0
 
-        vectors = await self.embedder.embed([text for _id, text in pending])
+        vectors = await self._embed_texts([text for _id, text in pending])
         if len(vectors) != len(pending):
             raise RuntimeError(
                 f"嵌入结果数量不匹配：输入 {len(pending)} 段，返回 {len(vectors)} 个向量"
@@ -743,6 +1219,7 @@ class KnowledgeBase:
                 vector = by_id.get(chunk.id)
                 if vector:
                     chunk.vector = list(vector)
+            self._vector_matrix = None
             if new_dims:
                 self._dims = new_dims
             self._needs_reindex = any(not chunk.vector for chunk in self._chunks)
@@ -801,9 +1278,17 @@ class KnowledgeBase:
             "chunk_size": self.chunk_size,
             "overlap": self.overlap,
             "lexical_weight": self.lexical_weight,
-            "mmr_lambda": self.mmr_lambda,
+            "heading_weight": self.heading_weight,
+            "exact_weight": self.exact_weight,
+            "dense_weight": max(
+                0.0, 1.0 - self.lexical_weight - self.heading_weight - self.exact_weight
+            ),
+            "fusion": self.fusion,
+            "candidate_pool": self.candidate_pool,
+            "rrf_k": self.rrf_k,
+            "rerank_top_n": self.rerank_top_n,
             "min_score": self.min_score,
-            "index_path": str(self.index_path) if self.index_path else None,
+            "index_path": str(self.db_path or self.index_path) if (self.db_path or self.index_path) else None,
             "missing_vectors": missing,
             "needs_reindex": missing > 0,
         }
@@ -822,6 +1307,32 @@ class KnowledgeBase:
     # 持久化
     # ------------------------------------------------------------------
     def _load(self) -> None:
+        if self.db_path is not None and self.db_path.exists():
+            meta, loaded = _read_sqlite(self.db_path)
+            if loaded or meta:
+                current_fingerprint = self._fingerprint()
+                stored_fingerprint = str(meta.get("embedder", ""))
+                stale_vectors = not meta or stored_fingerprint != current_fingerprint
+                if stale_vectors:
+                    for chunk in loaded:
+                        chunk.vector = []
+                with self._lock:
+                    self._chunks = loaded
+                    self._rebuild_lexical_locked()
+                    self._dims = None
+                    for chunk in self._chunks:
+                        if chunk.vector:
+                            self._dims = len(chunk.vector)
+                            break
+                    self._needs_reindex = any(not chunk.vector for chunk in self._chunks)
+                if stale_vectors and loaded:
+                    logger.info(
+                        "知识库索引的嵌入指纹已变化（%s -> %s），将在下次检索时重建向量",
+                        stored_fingerprint or "无",
+                        current_fingerprint,
+                    )
+                return
+
         path = self.index_path
         if path is None or not path.exists():
             return
@@ -910,6 +1421,18 @@ class KnowledgeBase:
                 stored_fingerprint or "无",
                 current_fingerprint,
             )
+        if self.db_path is not None:
+            _write_sqlite(
+                self.db_path,
+                {
+                    "version": _INDEX_VERSION,
+                    "chunk_size": self.chunk_size,
+                    "overlap": self.overlap,
+                    "embedder": current_fingerprint,
+                    "dims": self._dims,
+                },
+                self._chunks,
+            )
 
     def _snapshot_lines_locked(self) -> list[str]:
         meta = {
@@ -961,6 +1484,23 @@ class KnowledgeBase:
             raise
 
     async def _persist(self) -> None:
+        if self.db_path is not None:
+            with self._lock:
+                chunks = list(self._chunks)
+                meta = {
+                    "version": _INDEX_VERSION,
+                    "chunk_size": self.chunk_size,
+                    "overlap": self.overlap,
+                    "embedder": self._fingerprint(),
+                    "dims": self._dims,
+                }
+            try:
+                await asyncio.to_thread(_write_sqlite, self.db_path, meta, chunks)
+                self.last_persist_error = None
+            except Exception as exc:  # 索引写失败不应让检索/摄入整体不可用
+                self.last_persist_error = f"{type(exc).__name__}: {exc}"
+                logger.exception("知识库 SQLite 索引写入失败: %s", self.db_path)
+            return
         if self.index_path is None:
             return
         with self._lock:
@@ -987,8 +1527,15 @@ def configure_knowledge_base(
     index_dir: str | os.PathLike[str] | None = None,
     min_score: float = 0.0,
     lexical_weight: float = 0.35,
-    mmr_lambda: float = 0.7,
+    heading_weight: float = 0.0,
+    exact_weight: float = 0.0,
     default_top_k: int = 4,
+    fusion: str = "weighted",
+    candidate_pool: int = 100,
+    rrf_k: int = 60,
+    reranker: Any = None,
+    rerank_top_n: int = 0,
+    dedupe_documents: bool = False,
 ) -> KnowledgeBase:
     """替换进程级知识库（MiniBot 装配时调用，也可由 SDK 使用者自定义）。"""
     global _KB
@@ -999,8 +1546,15 @@ def configure_knowledge_base(
         index_dir=index_dir,
         min_score=min_score,
         lexical_weight=lexical_weight,
-        mmr_lambda=mmr_lambda,
+        heading_weight=heading_weight,
+        exact_weight=exact_weight,
         default_top_k=default_top_k,
+        fusion=fusion,
+        candidate_pool=candidate_pool,
+        rrf_k=rrf_k,
+        reranker=reranker,
+        rerank_top_n=rerank_top_n,
+        dedupe_documents=dedupe_documents,
     )
     return _KB
 
@@ -1178,7 +1732,7 @@ def knowledge_ingest_dir(path: str = ".", recursive: bool = False) -> str:
 
 @register_tool
 def knowledge_search(query: str, top_k: int = 0) -> str:
-    """在知识库中混合检索（关键词 + 向量 + MMR）最相关的原文片段；top_k=0 用配置默认值。"""
+    """在知识库中混合检索（关键词 + 向量）最相关的原文片段；top_k=0 用配置默认值。"""
     kb = get_knowledge_base()
     if len(kb) == 0:
         return "知识库为空，请先用 knowledge_ingest 或 knowledge_ingest_dir 摄入文档。"
@@ -1250,8 +1804,9 @@ def knowledge_stats() -> str:
         f"来源: {stats['sources']}，片段: {stats['chunks']}，字符: {stats['chars']}",
         f"嵌入: {stats['embedder']}，维度: {stats['dims'] or '未知'}",
         f"切块: {stats['chunk_size']} 字 / 重叠 {stats['overlap']} 字",
-        f"检索: 词法权重 {stats['lexical_weight']:.2f}，MMR λ {stats['mmr_lambda']:.2f}，"
-        f"最低分 {stats['min_score']:.2f}",
+        f"检索: 词法 {stats['lexical_weight']:.2f} / 标题 {stats['heading_weight']:.2f} / "
+        f"精确 {stats['exact_weight']:.2f} / 向量 {stats['dense_weight']:.2f}，"
+        f"融合 {stats['fusion']}，最低分 {stats['min_score']:.2f}",
         f"索引: {index_path}",
     ]
     if stats["needs_reindex"]:

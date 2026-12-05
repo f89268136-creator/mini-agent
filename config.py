@@ -62,6 +62,7 @@ _STR_FIELDS = {
     "workspace",
     "knowledge_dir",
     "embedding_backend",
+    "knowledge_fusion",
     "tool_approval",
     "feishu_app_id",
     "feishu_app_secret",
@@ -83,6 +84,9 @@ _INT_FIELDS = {
     "knowledge_chunk_size",
     "knowledge_chunk_overlap",
     "knowledge_top_k",
+    "knowledge_candidate_pool",
+    "knowledge_rrf_k",
+    "knowledge_rerank_top_n",
     "max_input_chars",
     "max_active_sessions",
     "max_concurrent_turns",
@@ -112,7 +116,8 @@ _FLOAT_FIELDS = {
     "langfuse_sample_rate",
     "knowledge_min_score",
     "knowledge_lexical_weight",
-    "knowledge_mmr_lambda",
+    "knowledge_heading_weight",
+    "knowledge_exact_weight",
     "approval_timeout",
     "context_compact_ratio",
     "intent_confidence_threshold",
@@ -133,6 +138,7 @@ _BOOL_FIELDS = {
     "multi_agent_enabled",
     "langfuse_enabled",
     "langfuse_redact",
+    "knowledge_dedupe_documents",
 }
 
 _TRUE_VALUES = {"1", "true", "yes", "on"}
@@ -244,7 +250,13 @@ class MiniConfig:
     knowledge_top_k: int = 4
     knowledge_min_score: float = 0.0
     knowledge_lexical_weight: float = 0.35
-    knowledge_mmr_lambda: float = 0.7
+    knowledge_heading_weight: float = 0.10
+    knowledge_exact_weight: float = 0.10
+    knowledge_fusion: str = "weighted"
+    knowledge_candidate_pool: int = 100
+    knowledge_rrf_k: int = 60
+    knowledge_rerank_top_n: int = 0
+    knowledge_dedupe_documents: bool = True
     # 只看不存：记录密钥来自环境变量 / 钥匙串 / 凭据文件，不回显密钥本身。
     credential_source: str = field(default="", init=False, repr=False, compare=False)
 
@@ -295,6 +307,7 @@ class MiniConfig:
         self.mem0_dir = self.mem0_dir.strip()
         self.todos_dir = self.todos_dir.strip()
         self.knowledge_dir = self.knowledge_dir.strip()
+        self.knowledge_fusion = self.knowledge_fusion.strip().lower()
         self.embedding_backend = self.embedding_backend.strip().lower()
         self.tool_approval = self.tool_approval.strip().lower()
         self.workspace = self.workspace.strip()
@@ -474,8 +487,31 @@ class MiniConfig:
             or not 0 <= self.knowledge_lexical_weight <= 1
         ):
             raise ConfigError("knowledge_lexical_weight 必须在 0..1 之间")
-        if not math.isfinite(self.knowledge_mmr_lambda) or not 0 <= self.knowledge_mmr_lambda <= 1:
-            raise ConfigError("knowledge_mmr_lambda 必须在 0..1 之间")
+        if (
+            not math.isfinite(self.knowledge_heading_weight)
+            or not 0 <= self.knowledge_heading_weight <= 1
+        ):
+            raise ConfigError("knowledge_heading_weight 必须在 0..1 之间")
+        if (
+            not math.isfinite(self.knowledge_exact_weight)
+            or not 0 <= self.knowledge_exact_weight <= 1
+        ):
+            raise ConfigError("knowledge_exact_weight 必须在 0..1 之间")
+        if (
+            self.knowledge_lexical_weight
+            + self.knowledge_heading_weight
+            + self.knowledge_exact_weight
+            > 1.0001
+        ):
+            raise ConfigError("knowledge 三个词法/精确通道权重之和不能超过 1")
+        if not 0 <= self.knowledge_rerank_top_n <= 100:
+            raise ConfigError("knowledge_rerank_top_n 必须在 0..100 之间")
+        if self.knowledge_fusion not in ("weighted", "rrf"):
+            raise ConfigError("knowledge_fusion 必须是 weighted 或 rrf")
+        if not 1 <= self.knowledge_candidate_pool <= 2000:
+            raise ConfigError("knowledge_candidate_pool 必须在 1..2000 之间")
+        if not 1 <= self.knowledge_rrf_k <= 1000:
+            raise ConfigError("knowledge_rrf_k 必须在 1..1000 之间")
         if not math.isfinite(self.langfuse_sample_rate) or not 0 <= self.langfuse_sample_rate <= 1:
             raise ConfigError("langfuse_sample_rate 必须在 0..1 之间")
         if self.langfuse_base_url is not None:
@@ -517,7 +553,7 @@ class MiniConfig:
             return
         raise MissingCredentialsError(
             "未配置 API 密钥：钥匙串、OPENAI_API_KEY 与凭据文件均为空，"
-            f"而端点 {self.api_base} 需要鉴权。运行 mini-agent login 完成一次配置。"
+            f"而端点 {self.api_base} 需要鉴权。运行 workloom login 完成一次配置。"
         )
 
     def needs_setup(self) -> bool:
@@ -555,7 +591,7 @@ def _warn_secret_hygiene(path: str, data: dict[str, Any]) -> None:
     """配置文件里出现密钥或权限过宽时给出告警（不打印密钥本身）。"""
     if data.get("api_key"):
         logger.warning(
-            "配置文件 %s 中包含 api_key，建议改用系统钥匙串（mini-agent login）"
+            "配置文件 %s 中包含 api_key，建议改用系统钥匙串（workloom login）"
             "或环境变量 OPENAI_API_KEY",
             path,
         )
@@ -929,7 +965,6 @@ def _apply_env(cfg: MiniConfig) -> None:
         "MINI_LANGFUSE_SAMPLE_RATE": "langfuse_sample_rate",
         "MINI_KNOWLEDGE_MIN_SCORE": "knowledge_min_score",
         "MINI_KNOWLEDGE_LEXICAL_WEIGHT": "knowledge_lexical_weight",
-        "MINI_KNOWLEDGE_MMR_LAMBDA": "knowledge_mmr_lambda",
         "MINI_APPROVAL_TIMEOUT": "approval_timeout",
         "MINI_CONTEXT_COMPACT_RATIO": "context_compact_ratio",
     }
@@ -956,3 +991,4 @@ def _set_number(
     except ValueError as exc:
         kind = "整数" if cast is int else "数字"
         raise ConfigError(f"环境变量 {env_name} 必须是合法{kind}，当前为 {raw!r}") from exc
+

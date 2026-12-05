@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 
 from mini_agent.agent.checkpoint import (
+    CheckpointStore,
     TurnCheckpoint,
     reset_checkpoint,
     set_checkpoint,
@@ -78,6 +79,22 @@ class TurnCheckpointTests(unittest.TestCase):
         checkpoint.rollback()
         self.assertEqual(target.read_text(encoding="utf-8"), "before")
 
+    def test_write_file_refuses_when_backup_fails(self) -> None:
+        target = self.workspace / "a.txt"
+        target.write_text("before", encoding="utf-8")
+
+        class _FailingCheckpoint:
+            def capture(self, _path) -> bool:
+                return False
+
+        token = set_checkpoint(_FailingCheckpoint())
+        try:
+            with self.assertRaises(RuntimeError):
+                write_file("a.txt", "after")
+        finally:
+            reset_checkpoint(token)
+        self.assertEqual(target.read_text(encoding="utf-8"), "before")
+
     def test_edit_file_uses_current_checkpoint(self) -> None:
         target = self.workspace / "a.txt"
         target.write_text("hello old world", encoding="utf-8")
@@ -104,6 +121,21 @@ class _WritingRunner:
         return "done"
 
 
+class _PendingActionRunner:
+    async def run(self, messages, on_delta=None, on_event=None, usage=None):
+        if on_event is not None:
+            await on_event(
+                {
+                    "type": "tool_start",
+                    "id": "call-1",
+                    "name": "write_file",
+                    "arguments": {"path": "a.txt"},
+                    "side_effect": True,
+                }
+            )
+        raise RuntimeError("crash while waiting for approval")
+
+
 class AgentLoopCheckpointTests(unittest.IsolatedAsyncioTestCase):
     async def test_failed_turn_restores_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -125,6 +157,12 @@ class AgentLoopCheckpointTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(RuntimeError):
                     await loop.handle_text(channel="sdk", sender="u", text="写文件")
                 self.assertEqual(target.read_text(encoding="utf-8"), "original")
+                records = CheckpointStore(str(root / "checkpoints")).list()
+                self.assertEqual(len(records), 1)
+                self.assertEqual(records[0].status, "rolled_back")
+                self.assertEqual(
+                    records[0].conversation_pointer["baseline_messages"], 1
+                )
             finally:
                 configure_policy(workspace=old_workspace)
 
@@ -148,9 +186,88 @@ class AgentLoopCheckpointTests(unittest.IsolatedAsyncioTestCase):
                 )
                 await loop.handle_text(channel="sdk", sender="u", text="写文件")
                 self.assertEqual(target.read_text(encoding="utf-8"), "from-runner")
-                self.assertFalse(checkpoints.exists())
+                records = CheckpointStore(str(checkpoints)).list()
+                self.assertEqual(len(records), 1)
+                self.assertEqual(records[0].status, "completed")
+                self.assertTrue(
+                    records[0].workspace_snapshot.get("cleaned", False)
+                )
             finally:
                 configure_policy(workspace=old_workspace)
+
+    async def test_pending_action_is_persisted_on_interruption(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            old_workspace = workspace_root()
+            configure_policy(workspace=workspace)
+            try:
+                checkpoints = root / "checkpoints"
+                loop = AgentLoop(
+                    MessageBus(),
+                    _PendingActionRunner(),
+                    SessionManager(str(root / "sessions"), "SYS"),
+                    session_idle_timeout=0,
+                    checkpoint_dir=str(checkpoints),
+                )
+                with self.assertRaises(RuntimeError):
+                    await loop.handle_text(channel="sdk", sender="u", text="写文件")
+                records = CheckpointStore(str(checkpoints)).list()
+                self.assertEqual(len(records), 1)
+                self.assertEqual(records[0].status, "rolled_back")
+                self.assertEqual(
+                    records[0].pending_action["tool_call"]["name"], "write_file"
+                )
+            finally:
+                configure_policy(workspace=old_workspace)
+
+
+class CheckpointStoreTests(unittest.TestCase):
+    def test_record_schema_and_versioning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = CheckpointStore(tmp)
+            checkpoint = store.create("sdk:a", baseline_messages=3)
+            self.assertTrue(checkpoint.record.run_id.startswith("run_"))
+            self.assertEqual(checkpoint.record.status, "running")
+            self.assertEqual(checkpoint.record.version, 1)
+            self.assertEqual(
+                checkpoint.record.conversation_pointer["baseline_messages"], 3
+            )
+
+            checkpoint.set_status("waiting_approval")
+            checkpoint.set_pending_action(
+                {"tool_call": {"id": "c1", "name": "write_file"}, "approval": "pending"},
+                status="waiting_approval",
+            )
+            loaded = store.load(checkpoint.record.run_id)
+            self.assertIsNotNone(loaded)
+            assert loaded is not None
+            self.assertEqual(loaded.record.status, "waiting_approval")
+            self.assertGreaterEqual(loaded.record.version, 3)
+            self.assertEqual(loaded.record.pending_action["approval"], "pending")
+
+    def test_workspace_snapshot_is_referenced(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            target = workspace / "a.txt"
+            target.write_text("old", encoding="utf-8")
+            store = CheckpointStore(root / "checkpoints")
+            checkpoint = store.create("sdk:a", baseline_messages=0)
+            checkpoint.capture(target)
+            self.assertEqual(
+                checkpoint.record.workspace_snapshot["file_count"], 1
+            )
+            self.assertIn(
+                "workspace", checkpoint.record.workspace_snapshot["manifest"]
+            )
+
+            target.write_text("new", encoding="utf-8")
+            checkpoint.rollback_workspace()
+            self.assertEqual(target.read_text(encoding="utf-8"), "old")
+            self.assertEqual(checkpoint.record.status, "rolled_back")
 
 
 if __name__ == "__main__":

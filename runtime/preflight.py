@@ -267,14 +267,14 @@ def _check_feishu(config) -> CheckResult:
             "feishu",
             "error",
             "飞书渠道尚未连接（缺少 " + "、".join(missing) + "）",
-            "运行 mini-agent feishu-login 扫码连接飞书",
+            "运行 workloom feishu-login 扫码连接飞书",
         )
     if importlib.util.find_spec("lark_oapi") is None:
         return CheckResult(
             "feishu",
             "error",
             "未安装飞书渠道依赖 lark-oapi",
-            'python -m pip install "mini-agent[feishu]"',
+            'python -m pip install "workloom[feishu]"',
         )
     return CheckResult("feishu", "ok", "飞书渠道依赖与凭据已就绪")
 
@@ -340,5 +340,5 @@ def _check_credentials(report: ConfigReport) -> CheckResult:
         "credentials",
         "warn",
         "未配置 API 密钥",
-        "运行 mini-agent login，或在设置页填写",
+        "运行 workloom login，或在设置页填写",
     )

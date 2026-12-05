@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,7 +24,11 @@ from mini_agent.agent.tools.knowledge import (
     reset_knowledge_base,
 )
 from mini_agent.agent.tools.policy import configure_policy
-from mini_agent.agent.tools.registry import Tool
+from mini_agent.agent.tools.registry import (
+    Tool,
+    configure_tool_timeout,
+    tool_timed_out,
+)
 from mini_agent.bus import MessageBus
 from mini_agent.providers.base import LLMProvider, LLMResponse, Message, Usage
 from mini_agent.providers.embeddings import HashingEmbedder
@@ -162,6 +167,28 @@ class ToolFailureTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(ok)
         self.assertIn("RuntimeError", rendered)
         self.assertIn("炸了", rendered)
+
+    async def test_tool_timeout_marks_side_effect_unknown(self) -> None:
+        def slow() -> str:
+            time.sleep(0.2)
+            return "副作用可能已经发生"
+
+        tool = Tool(
+            name="slow",
+            description="超时工具",
+            func=slow,
+            parameters={},
+            requires_approval=True,
+        )
+        configure_tool_timeout(0.02)
+        try:
+            ok, rendered = await tool.arun_with_status({})
+        finally:
+            configure_tool_timeout(0.0)
+        self.assertFalse(ok)
+        self.assertTrue(tool_timed_out())
+        self.assertIn("超时", rendered)
+        self.assertIn("副作用", rendered)
 
 
 class ApprovalGateTests(unittest.IsolatedAsyncioTestCase):

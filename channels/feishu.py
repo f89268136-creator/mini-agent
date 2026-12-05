@@ -7,7 +7,8 @@
 - SDK 的 WebSocket 客户端会占用模块级事件循环并阻塞，因此放在专用线程
   上运行；事件回调通过 ``run_coroutine_threadsafe`` 投回主事件循环；
 - 入站只处理文本消息；群聊默认只响应 @ 机器人的消息；
-- 出站只发送最终文本（忽略流式增量与工具事件），长文本按字符分片。
+- 出站优先 CardKit 流式卡片（增量合并、最终帧去重、429/5xx 重试），
+  失败/短回答回退普通文本；长文本按字符分片。
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import random
 import threading
 import time
 import uuid
@@ -32,6 +34,26 @@ _DEDUPE_LIMIT = 1_000
 _FEISHU_DOMAIN = "https://open.feishu.cn"
 _LARK_DOMAIN = "https://open.larksuite.com"
 _STREAM_ELEMENT_ID = "streaming_md"
+
+# CardKit 写接口的瞬时错误重试：只重试限流/网关类错误，权限/参数错误立即失败。
+_CARD_RETRY_ATTEMPTS = 3
+_CARD_RETRY_BASE_SECONDS = 0.2
+_CARD_TRANSIENT_CODES = frozenset({408, 409, 429, 500, 502, 503, 504})
+
+
+@dataclass
+class _StreamMetrics:
+    """飞书流式输出的轻量计数器，供基准/线上排障读取。"""
+
+    card_create: int = 0
+    card_update: int = 0
+    card_close: int = 0
+    card_retry: int = 0
+    card_retry_success: int = 0
+    card_fail: int = 0
+    final_skip: int = 0
+    text_fallback: int = 0
+    tail_fallback: int = 0
 
 # 飞书控制台可能同时订阅了阅读回执、表情回应、机器人入群等事件。
 # mini_agent 只处理消息事件；其余事件注册空处理器，避免 SDK 刷
@@ -87,6 +109,7 @@ class _StreamState:
     sequence: int = 0
     last_edit: float = 0.0
     last_sent_len: int = 0
+    last_text: str = ""
     failed: bool = False
     final: bool = False
     wake: asyncio.Event = field(default_factory=asyncio.Event)
@@ -259,7 +282,7 @@ class FeishuChannel(Channel):
     ) -> None:
         super().__init__(bus)
         if not app_id or not app_secret:
-            raise ValueError("飞书渠道未连接：运行 mini-agent feishu-login 扫码授权")
+            raise ValueError("飞书渠道未连接：运行 workloom feishu-login 扫码授权")
         if domain not in ("feishu", "lark"):
             raise ValueError("domain 必须是 feishu 或 lark")
         if group_policy not in ("mention", "open", "off"):
@@ -283,6 +306,7 @@ class FeishuChannel(Channel):
         self._running = False
         self._seen: OrderedDict[str, None] = OrderedDict()
         self._streams: dict[str, _StreamState] = {}
+        self._stream_metrics = _StreamMetrics()
 
     # ------------------------------------------------------------------
     # 生命周期
@@ -426,6 +450,7 @@ class FeishuChannel(Channel):
                     state.sequence = 1
                     state.last_edit = time.monotonic()
                     state.last_sent_len = len(state.text)
+                    state.last_text = state.text
                     continue
 
                 if state.final:
@@ -447,6 +472,7 @@ class FeishuChannel(Channel):
                 if ok:
                     state.last_edit = time.monotonic()
                     state.last_sent_len = len(state.text)
+                    state.last_text = state.text
                 else:
                     state.failed = True
                     return
@@ -461,13 +487,20 @@ class FeishuChannel(Channel):
         text = state.text.strip()
         updated = False
         if state.card_id and not state.failed and text:
-            state.sequence += 1
-            updated = await asyncio.to_thread(
-                self._update_stream_text_sync,
-                state.card_id,
-                text,
-                state.sequence,
-            )
+            if text != state.last_text:
+                state.sequence += 1
+                updated = await asyncio.to_thread(
+                    self._update_stream_text_sync,
+                    state.card_id,
+                    text,
+                    state.sequence,
+                )
+                if updated:
+                    state.last_text = text
+                    state.last_sent_len = len(text)
+            else:
+                # 最后一次增量已由后台 worker 写入卡片，避免重复 API 调用。
+                self._stream_metrics.final_skip += 1
         if state.card_id:
             state.sequence += 1
             with suppress(Exception):
@@ -476,6 +509,14 @@ class FeishuChannel(Channel):
                 )
         if updated or not text:
             return
+        if state.card_id and state.last_sent_len > 0:
+            # 卡片已经显示过前面部分，只补发未成功写入的尾部，避免用户看到重复全文。
+            tail = state.text[state.last_sent_len :].strip()
+            if tail:
+                self._stream_metrics.tail_fallback += 1
+                await self._send_text_chunks(chat_id, f"（续）\n{tail}")
+            return
+        self._stream_metrics.text_fallback += 1
         # 卡片不可用、短回答或更新失败：退回普通文本分片。
         await self._send_text_chunks(chat_id, text)
 
@@ -484,6 +525,24 @@ class FeishuChannel(Channel):
             ok = await asyncio.to_thread(self._send_text_sync, chat_id, chunk)
             if not ok:
                 break
+
+    def stream_metrics(self) -> dict[str, int]:
+        """返回飞书流式输出的累计计数（不重置），供基准/监控读取。"""
+        metrics = self._stream_metrics
+        return {
+            "card_create": metrics.card_create,
+            "card_update": metrics.card_update,
+            "card_close": metrics.card_close,
+            "card_retry": metrics.card_retry,
+            "card_retry_success": metrics.card_retry_success,
+            "card_fail": metrics.card_fail,
+            "final_skip": metrics.final_skip,
+            "text_fallback": metrics.text_fallback,
+            "tail_fallback": metrics.tail_fallback,
+        }
+
+    def reset_stream_metrics(self) -> None:
+        self._stream_metrics = _StreamMetrics()
 
     # ------------------------------------------------------------------
     # 入站
@@ -644,6 +703,60 @@ class FeishuChannel(Channel):
     # ------------------------------------------------------------------
     # CardKit 流式卡片
     # ------------------------------------------------------------------
+    @staticmethod
+    def _is_transient_card_exception(exc: BaseException) -> bool:
+        name = type(exc).__name__.lower()
+        if any(hint in name for hint in ("timeout", "connection", "ratelimit", "overload", "temporary")):
+            return True
+        text = str(exc)
+        return any(code in text for code in ("408", "409", "429", "500", "502", "503", "504"))
+
+    def _card_request(self, action: str, call, request):
+        """执行一次 CardKit 写请求；429/5xx/网络异常做有限退避重试。
+
+        非瞬时错误（权限、参数、缺少 CardKit 能力）立即返回失败，不浪费时间。
+        返回 SDK 的 response；异常耗尽时返回 None。
+        """
+        for attempt in range(1, _CARD_RETRY_ATTEMPTS + 1):
+            last_attempt = attempt >= _CARD_RETRY_ATTEMPTS
+            transient = True
+            response = None
+            try:
+                response = call(request)
+            except Exception as exc:  # noqa: BLE001 - 网络/SDK 异常统一分类
+                transient = self._is_transient_card_exception(exc)
+                if last_attempt or not transient:
+                    self._stream_metrics.card_fail += 1
+                    logger.warning("飞书 CardKit %s失败: %s", action, exc, exc_info=True)
+                    return None
+            else:
+                if response.success():
+                    if attempt > 1:
+                        self._stream_metrics.card_retry_success += 1
+                    return response
+                code = getattr(response, "code", 0)
+                try:
+                    code_int = int(code)
+                except (TypeError, ValueError):
+                    code_int = 0
+                transient = code_int in _CARD_TRANSIENT_CODES
+                if last_attempt or not transient:
+                    self._stream_metrics.card_fail += 1
+                    return response
+            self._stream_metrics.card_retry += 1
+            delay = min(_CARD_RETRY_BASE_SECONDS * (2 ** (attempt - 1)), 1.0)
+            delay *= random.uniform(0.8, 1.2)
+            logger.warning(
+                "飞书 CardKit %s瞬时失败（第 %d/%d 次），%.2fs 后重试",
+                action,
+                attempt,
+                _CARD_RETRY_ATTEMPTS,
+                delay,
+            )
+            time.sleep(delay)
+        self._stream_metrics.card_fail += 1
+        return None
+
     def _create_stream_card_sync(self, chat_id: str, initial_text: str = "") -> str | None:
         """创建 CardKit 流式卡片（带首段文本）并发送到会话，返回 card_id。"""
         if not chat_id or self._client is None:
@@ -684,8 +797,10 @@ class FeishuChannel(Channel):
                 )
                 .build()
             )
-            response = self._client.cardkit.v1.card.create(request)
-            if not response.success():
+            response = self._card_request(
+                "创建卡片", self._client.cardkit.v1.card.create, request
+            )
+            if response is None or not response.success():
                 logger.warning(
                     "创建飞书流式卡片失败: code=%s msg=%s",
                     getattr(response, "code", None),
@@ -701,6 +816,7 @@ class FeishuChannel(Channel):
             )
             if not self._send_content_sync(chat_id, "interactive", content):
                 return None
+            self._stream_metrics.card_create += 1
             return card_id
         except Exception:  # noqa: BLE001
             logger.warning("创建飞书流式卡片异常", exc_info=True)
@@ -730,14 +846,17 @@ class FeishuChannel(Channel):
                 )
                 .build()
             )
-            response = self._client.cardkit.v1.card_element.content(request)
-            if not response.success():
+            response = self._card_request(
+                "更新卡片", self._client.cardkit.v1.card_element.content, request
+            )
+            if response is None or not response.success():
                 logger.debug(
                     "更新飞书流式卡片失败: code=%s msg=%s",
                     getattr(response, "code", None),
                     getattr(response, "msg", None),
                 )
                 return False
+            self._stream_metrics.card_update += 1
             return True
         except Exception:  # noqa: BLE001
             logger.debug("更新飞书流式卡片异常", exc_info=True)
@@ -768,14 +887,17 @@ class FeishuChannel(Channel):
                 )
                 .build()
             )
-            response = self._client.cardkit.v1.card.settings(request)
-            if not response.success():
+            response = self._card_request(
+                "关闭卡片", self._client.cardkit.v1.card.settings, request
+            )
+            if response is None or not response.success():
                 logger.debug(
                     "关闭飞书流式卡片失败: code=%s msg=%s",
                     getattr(response, "code", None),
                     getattr(response, "msg", None),
                 )
                 return False
+            self._stream_metrics.card_close += 1
             return True
         except Exception:  # noqa: BLE001
             logger.debug("关闭飞书流式卡片异常", exc_info=True)
@@ -789,7 +911,7 @@ class FeishuChannel(Channel):
             import lark_oapi as lark
         except ImportError as exc:
             raise RuntimeError(
-                "飞书渠道需要 lark-oapi：pip install \"mini-agent[feishu]\""
+                "飞书渠道需要 lark-oapi：pip install \"workloom[feishu]\""
             ) from exc
         return lark
 

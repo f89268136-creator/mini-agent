@@ -236,8 +236,10 @@ def write_file(path: str, content: str) -> str:
         raise ValueError(f"单次写入不能超过 {_MAX_WRITE_CHARS} 个字符")
     full = resolve_workspace_path(path)
     checkpoint = current_checkpoint()
-    if checkpoint is not None:
-        checkpoint.capture(full)
+    if checkpoint is not None and not checkpoint.capture(full):
+        raise RuntimeError(
+            "checkpoint 备份失败，已拒绝写入；请检查 checkpoint_dir 权限/磁盘空间后重试"
+        )
     full.parent.mkdir(parents=True, exist_ok=True)
     _atomic_write_text(full, content)
     return f"已写入 {len(content)} 个字符到 {path}"
@@ -254,8 +256,10 @@ def edit_file(path: str, old: str, new: str, replace_all: bool = False) -> str:
         raise ValueError("old 不能为空字符串")
     full = resolve_workspace_path(path, must_exist=True)
     checkpoint = current_checkpoint()
-    if checkpoint is not None:
-        checkpoint.capture(full)
+    if checkpoint is not None and not checkpoint.capture(full):
+        raise RuntimeError(
+            "checkpoint 备份失败，已拒绝编辑；请检查 checkpoint_dir 权限/磁盘空间后重试"
+        )
     with open(full, "r", encoding="utf-8") as handle:
         text = handle.read()
     count = text.count(old)
