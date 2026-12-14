@@ -337,6 +337,67 @@ class CliChannel(Channel):
             return False
         return answer.strip().lower() in {"y", "yes", "是"}
 
+    async def request_interaction(
+        self,
+        *,
+        session_key: str,
+        sender: str,
+        request,
+    ):
+        """终端里处理结构化人工决策：按编号选方案，或 y/N 确认敏感操作。"""
+        from ..agent.interaction import InteractionResult
+
+        if not sys.stdin.isatty():
+            print(
+                "（需要人工确认，但当前是非交互模式，已拒绝）",
+                flush=True,
+            )
+            return InteractionResult(
+                getattr(request, "request_id", ""),
+                "denied",
+                text="非交互模式无法确认，已拒绝。",
+            )
+        self._end_stream_line()
+        print(f"\n[{request.title}]", flush=True)
+        detail = getattr(request, "detail", "") or ""
+        if detail:
+            print(detail, flush=True)
+        options = list(getattr(request, "options", None) or [])
+        for index, option in enumerate(options, 1):
+            label = option.get("label", "")
+            description = option.get("description", "")
+            suffix = f"：{description}" if description else ""
+            print(f"  {index}) {option.get('id')} - {label}{suffix}", flush=True)
+        try:
+            if options:
+                answer = await asyncio.to_thread(
+                    input, "请选择编号（直接回车=拒绝）："
+                )
+                answer = answer.strip()
+                if answer.isdigit() and 1 <= int(answer) <= len(options):
+                    return InteractionResult(
+                        getattr(request, "request_id", ""),
+                        "selected",
+                        selected=options[int(answer) - 1].get("id"),
+                    )
+                if getattr(request, "allow_free_text", False) and answer:
+                    return InteractionResult(
+                        getattr(request, "request_id", ""), "selected", text=answer
+                    )
+                return InteractionResult(
+                    getattr(request, "request_id", ""), "denied"
+                )
+            answer = await asyncio.to_thread(input, "允许执行？[y/N] ")
+        except (EOFError, KeyboardInterrupt):
+            return InteractionResult(
+                getattr(request, "request_id", ""), "cancelled"
+            )
+        approved = answer.strip().lower() in {"y", "yes", "是"}
+        return InteractionResult(
+            getattr(request, "request_id", ""),
+            "approved" if approved else "denied",
+        )
+
     async def stop(self) -> None:
         self._stop_reader.set()
         self._want_line.set()  # 唤醒可能在等待"下一行"的读线程

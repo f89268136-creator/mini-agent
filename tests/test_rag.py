@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -312,6 +311,88 @@ class RrfFusionTests(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             KnowledgeBase(HashingEmbedder(32), fusion="bogus")
+
+
+class DocumentLoaderTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def test_csv_table_becomes_structured_chunk(self) -> None:
+        from mini_agent.agent.tools.document_loader import load_document
+        from mini_agent.providers.embeddings import HashingEmbedder
+
+        path = self.root / "servers.csv"
+        path.write_text("host,port\nweb-01,8080\nweb-02,8081\n", encoding="utf-8")
+        loaded = load_document(path)
+        self.assertEqual(loaded.doc_type, "csv")
+        self.assertEqual(loaded.blocks[0].columns, ["host", "port"])
+        kb = KnowledgeBase(HashingEmbedder(64), chunk_size=200, overlap=10)
+        count = asyncio.run(kb.ingest_document(path))
+        self.assertGreater(count, 0)
+        hit = asyncio.run(kb.search_hits("web-01 8080", top_k=1))[0]
+        self.assertIn("web-01", hit.text)
+        self.assertEqual(hit.row_start, 2)
+        self.assertGreaterEqual(hit.row_end, 2)
+
+    def test_docx_heading_and_table_are_preserved(self) -> None:
+        from docx import Document
+        from mini_agent.agent.tools.document_loader import load_document
+
+        path = self.root / "manual.docx"
+        doc = Document()
+        doc.add_heading("部署", level=1)
+        doc.add_paragraph("使用 blue-green 方式部署。")
+        table = doc.add_table(rows=2, cols=2)
+        table.cell(0, 0).text = "环境"
+        table.cell(0, 1).text = "负责人"
+        table.cell(1, 0).text = "生产"
+        table.cell(1, 1).text = "张三"
+        doc.save(path)
+
+        loaded = load_document(path)
+        self.assertEqual(loaded.doc_type, "docx")
+        self.assertTrue(any(block.kind == "heading" and block.text == "部署" for block in loaded.blocks))
+        self.assertTrue(any(block.kind == "table" and block.columns == ["环境", "负责人"] for block in loaded.blocks))
+
+    def test_xlsx_sheet_rows_are_preserved(self) -> None:
+        from openpyxl import Workbook
+        from mini_agent.agent.tools.document_loader import load_document
+
+        path = self.root / "tickets.xlsx"
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "工单"
+        ws.append(["编号", "状态"])
+        ws.append(["A-1", "完成"])
+        ws.append(["A-2", "处理中"])
+        wb.save(path)
+        wb.close()
+
+        loaded = load_document(path)
+        self.assertEqual(loaded.doc_type, "xlsx")
+        table = next(block for block in loaded.blocks if block.kind == "table")
+        self.assertEqual(table.sheet, "工单")
+        self.assertEqual(table.columns, ["编号", "状态"])
+        self.assertEqual(table.row_start, 2)
+        self.assertEqual(table.row_end, 3)
+
+    def test_pdf_loader_keeps_page_number(self) -> None:
+        from unittest.mock import Mock, patch
+        from mini_agent.agent.tools.document_loader import load_document
+
+        path = self.root / "paper.pdf"
+        path.write_bytes(b"%PDF-1.4\n")
+        page = Mock()
+        page.extract_text.return_value = "第一页的正文。"
+        reader = Mock()
+        reader.pages = [page]
+        with patch("pypdf.PdfReader", return_value=reader):
+            loaded = load_document(path)
+        self.assertEqual(loaded.doc_type, "pdf")
+        self.assertEqual(loaded.blocks[0].page, 1)
+        self.assertIn("第一页", loaded.blocks[0].text)
 
 
 if __name__ == "__main__":

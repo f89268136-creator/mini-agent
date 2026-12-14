@@ -229,7 +229,7 @@ def _atomic_write_text(full: Path, text: str) -> None:
             os.unlink(temp_path)
 
 
-@register_tool(requires_approval=True)
+@register_tool(requires_approval=True, side_effect_kind="file")
 def write_file(path: str, content: str) -> str:
     """把 content 写入工作区内的文件，父目录不存在时自动创建。"""
     if len(content) > _MAX_WRITE_CHARS:
@@ -245,7 +245,7 @@ def write_file(path: str, content: str) -> str:
     return f"已写入 {len(content)} 个字符到 {path}"
 
 
-@register_tool(requires_approval=True)
+@register_tool(requires_approval=True, side_effect_kind="file")
 def edit_file(path: str, old: str, new: str, replace_all: bool = False) -> str:
     """把文件中的 old 文本替换成 new。
 
@@ -515,6 +515,20 @@ async def _read_limited(
     return b"".join(chunks), truncated
 
 
+def _decode_shell_output(raw: bytes) -> str:
+    """优先按 UTF-8 解码，失败再退回系统编码。
+
+    Windows 子进程可能输出 UTF-8（例如 ``PYTHONIOENCODING=utf-8`` 或不带
+    控制台的 Python），也可能输出 GBK；只按系统编码解会把中文路径变成乱码。
+    """
+    if not raw:
+        return ""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode(locale.getencoding(), errors="replace")
+
+
 async def _terminate_tree(proc: asyncio.subprocess.Process) -> None:
     """终止子进程及其子进程；超时或取消都要调用，避免命令继续产生副作用。"""
     if proc.returncode is None:
@@ -543,7 +557,7 @@ async def _terminate_tree(proc: asyncio.subprocess.Process) -> None:
         pass
 
 
-@register_tool(requires_approval=True)
+@register_tool(requires_approval=True, side_effect_kind="shell")
 async def run_shell(command: str, timeout: float = 30.0) -> str:
     """在系统 shell 里执行一条命令，返回退出码和输出；默认禁用，需显式开启。
 
@@ -585,9 +599,8 @@ async def run_shell(command: str, timeout: float = 30.0) -> str:
         raise
 
     await proc.wait()
-    encoding = locale.getencoding()
-    output = stdout_raw.decode(encoding, errors="replace")
-    stderr = stderr_raw.decode(encoding, errors="replace")
+    output = _decode_shell_output(stdout_raw)
+    stderr = _decode_shell_output(stderr_raw)
     if stderr:
         output += f"\n[stderr]\n{stderr}"
     output = output.strip()

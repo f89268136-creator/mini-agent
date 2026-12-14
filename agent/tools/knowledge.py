@@ -8,7 +8,7 @@
   采用临时文件 + ``os.replace`` 原子替换；进程重启后无需重新摄入。
 - **嵌入指纹**：索引记录嵌入模型与端点；换了嵌入模型/端点后旧向量自动作废，
   首次检索时按当前模型重建，避免"维度相同但向量空间不同"的静默错配。
-- **混合检索**：BM25 关键词分 + 余弦向量分加权融合，兼顾专有名词与语义相似；
+- **混合检索**：BM25 正文/标题 + 精确匹配 + 向量四路，默认 RRF 融合，兼顾专有名词与语义相似；
   嵌入服务不可用时自动退化为纯关键词检索。
 - **索引管理**：按来源删除、目录批量摄入、来源/片段统计。
 
@@ -35,7 +35,7 @@ from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -46,8 +46,22 @@ except ImportError:  # pragma: no cover - 默认环境通常有 numpy
     np = None
 
 from ...providers.embeddings import Embedder, embedder_from_env
+from .document_loader import (
+    DOCUMENT_SUFFIXES,
+    ChunkDraft,
+    is_supported_document,
+    load_document,
+    chunk_document,
+)
 from .policy import resolve_workspace_path, workspace_root
 from .registry import register_tool
+
+from .text_clean import (
+    detect_content_type as _detect_content_type,
+    detect_lang as _detect_lang,
+    is_meaningful as _is_meaningful,
+    normalize_text as _normalize_text,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +70,7 @@ _MAX_TOP_K = 20
 _MAX_DIR_FILES = 200
 _INDEX_FILENAME = "index.jsonl"
 _DB_FILENAME = "index.sqlite3"
-_INDEX_VERSION = 2
+_INDEX_VERSION = 3
 
 _TEXT_SUFFIXES = frozenset(
     {
@@ -106,6 +120,14 @@ class SearchHit:
     start_line: int = 0
     end_line: int = 0
     chunk_id: str = ""
+    page: int = 0
+    sheet: str = ""
+    row_start: int = 0
+    row_end: int = 0
+    table_id: str = ""
+    doc_type: str = ""
+    lang: str = ""
+    content_type: str = ""
 
 
 @dataclass(slots=True)
@@ -119,15 +141,19 @@ class _Chunk:
     end_line: int = 0
     ingested_at: str = ""
     vector: list[float] = field(default_factory=list)
+    page: int = 0
+    sheet: str = ""
+    row_start: int = 0
+    row_end: int = 0
+    table_id: str = ""
+    doc_type: str = ""
+    lang: str = ""
+    content_type: str = ""
 
 
 # ----------------------------------------------------------------------
 # 切块
 # ----------------------------------------------------------------------
-def _normalize_text(text: str) -> str:
-    return text.replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff")
-
-
 def _semantic_blocks(text: str) -> list[tuple[str, str, int, int]]:
     """按 Markdown 标题与空行切成语义块，返回 (最近标题, 块文本, 起始行, 结束行)。"""
     blocks: list[tuple[str, str, int, int]] = []
@@ -493,39 +519,6 @@ def _top_by_score(candidates: list[tuple[int, float]], limit: int) -> list[int]:
     return [index for index, _score in ordered[:limit]]
 
 
-class CrossEncoderReranker:
-    """可选的 Cross-Encoder 重排器；未安装 sentence-transformers 时自动跳过。"""
-
-    def __init__(self, model_name: str = "BAAI/bge-reranker-v2-m3") -> None:
-        self.model_name = model_name
-        self._model: Any = None
-        self._load_failed = False
-
-    def _load(self) -> Any:
-        if self._model is not None or self._load_failed:
-            return self._model
-        try:
-            from sentence_transformers import CrossEncoder
-
-            self._model = CrossEncoder(self.model_name)
-        except Exception as exc:  # noqa: BLE001 - 可选依赖，缺失时退化
-            self._load_failed = True
-            logger.warning("Cross-Encoder 不可用，跳过重排：%s", exc)
-        return self._model
-
-    def rerank(self, query: str, hits: list[SearchHit], top_n: int) -> list[SearchHit]:
-        model = self._load()
-        if model is None or not hits:
-            return hits[:top_n] if top_n > 0 else hits
-        try:
-            scores = model.predict([(query, hit.text) for hit in hits])
-        except Exception:  # noqa: BLE001 - 重排失败不影响基础检索
-            logger.warning("Cross-Encoder 重排失败，保留融合顺序", exc_info=True)
-            return hits[:top_n] if top_n > 0 else hits
-        ordered = sorted(zip(hits, scores), key=lambda item: float(item[1]), reverse=True)
-        return [hit for hit, _score in ordered[:top_n]]
-
-
 # ----------------------------------------------------------------------
 # 索引持久化辅助
 # ----------------------------------------------------------------------
@@ -571,8 +564,22 @@ def _write_sqlite(path: Path, meta: dict[str, Any], chunks: list[_Chunk]) -> Non
                 "CREATE TABLE IF NOT EXISTS chunks ("
                 "id TEXT PRIMARY KEY, source TEXT NOT NULL, heading TEXT, text TEXT NOT NULL, "
                 "position INTEGER NOT NULL, start_line INTEGER, end_line INTEGER, "
-                "ingested_at TEXT, vector BLOB)"
+                "ingested_at TEXT, vector BLOB, page INTEGER, sheet TEXT, "
+                "row_start INTEGER, row_end INTEGER, table_id TEXT, doc_type TEXT)"
             )
+            existing = {
+                str(row[1]) for row in conn.execute("PRAGMA table_info(chunks)")
+            }
+            for column, ddl in (
+                ("page", "INTEGER"),
+                ("sheet", "TEXT"),
+                ("row_start", "INTEGER"),
+                ("row_end", "INTEGER"),
+                ("table_id", "TEXT"),
+                ("doc_type", "TEXT"),
+            ):
+                if column not in existing:
+                    conn.execute(f"ALTER TABLE chunks ADD COLUMN {column} {ddl}")
             try:
                 conn.execute(
                     "CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5("
@@ -593,13 +600,20 @@ def _write_sqlite(path: Path, meta: dict[str, Any], chunks: list[_Chunk]) -> Non
                     chunk.end_line,
                     chunk.ingested_at,
                     _vector_to_blob(chunk.vector) if chunk.vector else None,
+                    chunk.page,
+                    chunk.sheet,
+                    chunk.row_start,
+                    chunk.row_end,
+                    chunk.table_id,
+                    chunk.doc_type,
                 )
                 for chunk in chunks
             ]
             conn.executemany(
                 "INSERT INTO chunks "
-                "(id, source, heading, text, position, start_line, end_line, ingested_at, vector) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "(id, source, heading, text, position, start_line, end_line, ingested_at, vector, "
+                "page, sheet, row_start, row_end, table_id, doc_type) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 rows,
             )
             try:
@@ -636,18 +650,25 @@ def _read_sqlite(path: Path) -> tuple[dict[str, Any], list[_Chunk]]:
             return {}, []
         chunks: list[_Chunk] = []
         for row in rows:
-            raw = row["vector"]
+            data = dict(row)
+            raw = data.get("vector")
             chunks.append(
                 _Chunk(
-                    id=str(row["id"]),
-                    source=str(row["source"] or ""),
-                    text=str(row["text"] or ""),
-                    heading=str(row["heading"] or ""),
-                    position=int(row["position"] or 0),
-                    start_line=int(row["start_line"] or 0),
-                    end_line=int(row["end_line"] or 0),
-                    ingested_at=str(row["ingested_at"] or ""),
+                    id=str(data.get("id", "")),
+                    source=str(data.get("source") or ""),
+                    text=str(data.get("text") or ""),
+                    heading=str(data.get("heading") or ""),
+                    position=int(data.get("position") or 0),
+                    start_line=int(data.get("start_line") or 0),
+                    end_line=int(data.get("end_line") or 0),
+                    ingested_at=str(data.get("ingested_at") or ""),
                     vector=_blob_to_vector(raw) if raw else [],
+                    page=int(data.get("page") or 0),
+                    sheet=str(data.get("sheet") or ""),
+                    row_start=int(data.get("row_start") or 0),
+                    row_end=int(data.get("row_end") or 0),
+                    table_id=str(data.get("table_id") or ""),
+                    doc_type=str(data.get("doc_type") or ""),
                 )
             )
         return meta, chunks
@@ -673,8 +694,6 @@ class KnowledgeBase:
         fusion: str = "weighted",
         candidate_pool: int = 100,
         rrf_k: int = 60,
-        reranker: Any = None,
-        rerank_top_n: int = 0,
         dedupe_documents: bool = False,
     ):
         if chunk_size < 1:
@@ -699,8 +718,6 @@ class KnowledgeBase:
             raise ValueError("candidate_pool 必须 >= 1")
         if rrf_k < 1:
             raise ValueError("rrf_k 必须 >= 1")
-        if rerank_top_n < 0:
-            raise ValueError("rerank_top_n 必须 >= 0")
 
         self.embedder = embedder
         self.chunk_size = chunk_size
@@ -713,8 +730,6 @@ class KnowledgeBase:
         self.fusion = fusion
         self.candidate_pool = int(candidate_pool)
         self.rrf_k = int(rrf_k)
-        self.reranker = reranker
-        self.rerank_top_n = int(rerank_top_n)
         self.dedupe_documents = bool(dedupe_documents)
 
         self.index_path = (
@@ -791,11 +806,22 @@ class KnowledgeBase:
                 await self.delete_source(source)
             return 0
 
+        # 库内去重：同一来源已经存在的相同片段不再重复写入/重复计费嵌入。
+        existing: set[str] = set()
+        if source and not replace_source:
+            with self._lock:
+                existing = {
+                    hashlib.sha1(chunk.text.encode("utf-8")).hexdigest()
+                    for chunk in self._chunks
+                    if chunk.source == source
+                }
         seen: set[str] = set()
         selected: list[tuple[str, str, int, int, int]] = []
         for piece, heading, position, start_line, end_line in pieces:
+            if not _is_meaningful(piece):
+                continue
             digest = hashlib.sha1(piece.encode("utf-8")).hexdigest()
-            if digest in seen:
+            if digest in seen or digest in existing:
                 continue
             seen.add(digest)
             selected.append((piece, heading, position, start_line, end_line))
@@ -837,12 +863,96 @@ class KnowledgeBase:
                     end_line=end_line,
                     ingested_at=now,
                     vector=list(vector),
+                    lang=_detect_lang(piece),
+                    content_type=_detect_content_type(piece, heading, ""),
                 )
                 self._chunks.append(chunk)
                 self._index_chunk_locked(chunk)
             if new_dims:
                 self._dims = new_dims
 
+        await self._persist()
+        return len(selected)
+
+    async def ingest_document(
+        self,
+        path: str | os.PathLike[str],
+        source: str = "",
+        *,
+        replace_source: bool = True,
+    ) -> int:
+        """加载 Word/PDF/Excel/CSV/Markdown 后按 block 切块并入库。"""
+        document = load_document(path)
+        drafts = chunk_document(document, self.chunk_size, self.overlap)
+        source = (source or document.source or "").strip()
+        if not drafts:
+            if replace_source and source:
+                await self.delete_source(source)
+            return 0
+        total_chars = sum(len(draft.text) for draft in drafts)
+        if total_chars > _MAX_INGEST_CHARS:
+            raise ValueError(f"文档超过 {_MAX_INGEST_CHARS} 字符，请先拆分后再摄入")
+
+        seen: set[str] = set()
+        selected: list[ChunkDraft] = []
+        for draft in drafts:
+            text = _normalize_text(draft.text)
+            if not _is_meaningful(text):
+                continue
+            digest = hashlib.sha1(text.encode("utf-8")).hexdigest()
+            if digest in seen:
+                continue
+            seen.add(digest)
+            selected.append(replace(draft, text=text))
+
+        vectors = await self._embed_texts([draft.text for draft in selected])
+        if len(vectors) != len(selected):
+            raise RuntimeError(
+                f"嵌入结果数量不匹配：输入 {len(selected)} 段，返回 {len(vectors)} 个向量"
+            )
+        dims = {len(vector) for vector in vectors if vector}
+        if len(dims) > 1:
+            raise RuntimeError("同一次嵌入返回了不同维度的向量，请检查嵌入服务")
+        new_dims = dims.pop() if dims else 0
+
+        with self._lock:
+            if self._dims and new_dims and new_dims != self._dims:
+                raise RuntimeError(
+                    f"嵌入维度不一致：知识库为 {self._dims} 维，本次为 {new_dims} 维。"
+                    f"请删除索引文件 {self.index_path}，或清空知识库后重新摄入。"
+                )
+            if replace_source and source:
+                self._remove_source_locked(source)
+            now = _now_iso()
+            base_position = len(self._chunks)
+            for offset, (draft, vector) in enumerate(zip(selected, vectors)):
+                chunk = _Chunk(
+                    id=hashlib.sha1(
+                        f"{source}|{base_position + offset}|{draft.text}".encode("utf-8")
+                    ).hexdigest()[:16],
+                    source=source,
+                    text=draft.text,
+                    heading=draft.heading,
+                    position=base_position + offset,
+                    start_line=draft.start_line,
+                    end_line=draft.end_line,
+                    ingested_at=now,
+                    vector=list(vector),
+                    page=draft.page,
+                    sheet=draft.sheet,
+                    row_start=draft.row_start,
+                    row_end=draft.row_end,
+                    table_id=draft.table_id,
+                    doc_type=draft.doc_type or document.doc_type,
+                    lang=_detect_lang(draft.text),
+                    content_type=_detect_content_type(
+                        draft.text, draft.heading, draft.table_id
+                    ),
+                )
+                self._chunks.append(chunk)
+                self._index_chunk_locked(chunk)
+            if new_dims:
+                self._dims = new_dims
         await self._persist()
         return len(selected)
 
@@ -913,6 +1023,8 @@ class KnowledgeBase:
                     end_line=end_line,
                     ingested_at=now,
                     vector=list(vector),
+                    lang=_detect_lang(piece),
+                    content_type=_detect_content_type(piece, heading, ""),
                 )
                 self._chunks.append(chunk)
                 self._index_chunk_locked(chunk)
@@ -1048,12 +1160,13 @@ class KnowledgeBase:
             start_lines = [chunk.start_line for chunk in self._chunks]
             end_lines = [chunk.end_line for chunk in self._chunks]
             chunk_ids = [chunk.id for chunk in self._chunks]
+            pages = [chunk.page for chunk in self._chunks]
+            sheets = [chunk.sheet for chunk in self._chunks]
+            row_starts = [chunk.row_start for chunk in self._chunks]
+            row_ends = [chunk.row_end for chunk in self._chunks]
+            table_ids = [chunk.table_id for chunk in self._chunks]
+            doc_types = [chunk.doc_type for chunk in self._chunks]
             chunks_snapshot = list(self._chunks)
-            vectors = (
-                [list(chunk.vector) for chunk in self._chunks]
-                if np is None
-                else []
-            )
             counters = list(self._counters)
             lengths = list(self._lengths)
             postings = dict(self._postings)
@@ -1155,10 +1268,7 @@ class KnowledgeBase:
         if not candidates:
             return []
 
-        pool_limit = limit
-        if self.reranker is not None and self.rerank_top_n > 0:
-            pool_limit = max(limit, min(self.candidate_pool, 50))
-        selected = _top_by_score(candidates, pool_limit)
+        selected = _top_by_score(candidates, limit)
         scores = dict(candidates)
         hits = [
             SearchHit(
@@ -1170,6 +1280,12 @@ class KnowledgeBase:
                 start_line=start_lines[index],
                 end_line=end_lines[index],
                 chunk_id=chunk_ids[index],
+                page=pages[index],
+                sheet=sheets[index],
+                row_start=row_starts[index],
+                row_end=row_ends[index],
+                table_id=table_ids[index],
+                doc_type=doc_types[index],
             )
             for index in selected
         ]
@@ -1183,8 +1299,6 @@ class KnowledgeBase:
                 seen_sources.add(key)
                 deduped.append(hit)
             hits = deduped
-        if self.reranker is not None and self.rerank_top_n > 0:
-            hits = self.reranker.rerank(query, hits, self.rerank_top_n)
         return hits[:limit]
 
     async def ensure_vectors(self) -> int:
@@ -1286,7 +1400,6 @@ class KnowledgeBase:
             "fusion": self.fusion,
             "candidate_pool": self.candidate_pool,
             "rrf_k": self.rrf_k,
-            "rerank_top_n": self.rerank_top_n,
             "min_score": self.min_score,
             "index_path": str(self.db_path or self.index_path) if (self.db_path or self.index_path) else None,
             "missing_vectors": missing,
@@ -1399,6 +1512,8 @@ class KnowledgeBase:
                         start_line=int(record.get("start_line", 0) or 0),
                         end_line=int(record.get("end_line", 0) or 0),
                         ingested_at=str(record.get("ingested_at", "")),
+                        lang=str(record.get("lang") or ""),
+                        content_type=str(record.get("content_type") or ""),
                         vector=vector,
                     )
                 )
@@ -1455,6 +1570,8 @@ class KnowledgeBase:
                 "end_line": chunk.end_line,
                 "text": chunk.text,
                 "ingested_at": chunk.ingested_at,
+                "lang": chunk.lang,
+                "content_type": chunk.content_type,
             }
             if chunk.vector:
                 record["vec"] = _encode_vector(chunk.vector)
@@ -1533,8 +1650,6 @@ def configure_knowledge_base(
     fusion: str = "weighted",
     candidate_pool: int = 100,
     rrf_k: int = 60,
-    reranker: Any = None,
-    rerank_top_n: int = 0,
     dedupe_documents: bool = False,
 ) -> KnowledgeBase:
     """替换进程级知识库（MiniBot 装配时调用，也可由 SDK 使用者自定义）。"""
@@ -1552,8 +1667,6 @@ def configure_knowledge_base(
         fusion=fusion,
         candidate_pool=candidate_pool,
         rrf_k=rrf_k,
-        reranker=reranker,
-        rerank_top_n=rerank_top_n,
         dedupe_documents=dedupe_documents,
     )
     return _KB
@@ -1618,6 +1731,14 @@ def citation_payload(hits: list[SearchHit], *, max_items: int = 8, snippet_chars
                 "heading": hit.heading,
                 "start_line": hit.start_line,
                 "end_line": hit.end_line,
+                "page": hit.page,
+                "sheet": hit.sheet,
+                "row_start": hit.row_start,
+                "row_end": hit.row_end,
+                "table_id": hit.table_id,
+                "doc_type": hit.doc_type,
+                "lang": hit.lang,
+                "content_type": hit.content_type,
                 "score": round(float(hit.score), 4),
                 "snippet": text,
                 "chunk_id": hit.chunk_id,
@@ -1631,16 +1752,6 @@ def citation_payload(hits: list[SearchHit], *, max_items: int = 8, snippet_chars
 # ----------------------------------------------------------------------
 # 工具
 # ----------------------------------------------------------------------
-def _read_text_file(path: Path) -> str:
-    data = path.read_bytes()
-    if b"\x00" in data[:4096]:
-        raise ValueError("文件看起来是二进制内容，无法作为文本摄入")
-    try:
-        return data.decode("utf-8")
-    except UnicodeDecodeError:
-        return data.decode("utf-8", errors="replace")
-
-
 def _source_name(path: Path) -> str:
     try:
         return path.relative_to(workspace_root()).as_posix()
@@ -1653,23 +1764,25 @@ def _iter_document_files(root: Path, recursive: bool) -> list[Path]:
     files = [
         path
         for path in iterator
-        if path.is_file() and path.suffix.lower() in _TEXT_SUFFIXES
+        if path.is_file() and path.suffix.lower() in DOCUMENT_SUFFIXES
     ]
     return sorted(files, key=lambda item: item.as_posix())
 
 
-@register_tool
+@register_tool(side_effect_kind="knowledge")
 def knowledge_ingest(path: str) -> str:
-    """把工作区内的文本/Markdown 文件加入知识库；之后可用 knowledge_search 检索。"""
+    """把工作区内的文本、Markdown、DOCX、PDF、XLSX、CSV 等文档加入知识库。"""
     full = resolve_workspace_path(path, must_exist=True)
     if full.is_dir():
         return f"{path} 是目录，请使用 knowledge_ingest_dir 批量摄入。"
-    text = _read_text_file(full)
-    if len(text) > _MAX_INGEST_CHARS:
-        raise ValueError(f"文档超过 {_MAX_INGEST_CHARS} 字符，请先拆分后再摄入")
+    if not is_supported_document(full):
+        raise ValueError(
+            f"不支持的文档格式 {full.suffix or '(无后缀)'}；"
+            f"支持 {', '.join(sorted(DOCUMENT_SUFFIXES))}"
+        )
     kb = get_knowledge_base()
     source = _source_name(full)
-    count = asyncio.run(kb.ingest(text, source=source, replace_source=True))
+    count = asyncio.run(kb.ingest_document(full, source=source, replace_source=True))
     suffix = "（索引写入失败，当前仅内存可用）" if kb.last_persist_error else ""
     return (
         f"已从 {source} 摄入 {count} 个片段，"
@@ -1677,9 +1790,9 @@ def knowledge_ingest(path: str) -> str:
     )
 
 
-@register_tool
+@register_tool(side_effect_kind="knowledge")
 def knowledge_ingest_dir(path: str = ".", recursive: bool = False) -> str:
-    """批量摄入工作区内某个目录下的文本/代码文件（单个文件上限 200 万字符）。"""
+    """批量摄入工作区内某个目录下的文本/Office/PDF 文档（单文件上限 200 万字符）。"""
     full = resolve_workspace_path(path, must_exist=True)
     if not full.is_dir():
         return f"{path} 不是目录；单个文件请使用 knowledge_ingest。"
@@ -1687,7 +1800,7 @@ def knowledge_ingest_dir(path: str = ".", recursive: bool = False) -> str:
     files = _iter_document_files(full, recursive)
     if not files:
         return (
-            f"目录 {path} 下没有可摄入的文本文件（支持 {', '.join(sorted(_TEXT_SUFFIXES))}）。"
+            f"目录 {path} 下没有可摄入的文档（支持 {', '.join(sorted(DOCUMENT_SUFFIXES))}）。"
         )
 
     truncated = len(files) > _MAX_DIR_FILES
@@ -1701,15 +1814,12 @@ def knowledge_ingest_dir(path: str = ".", recursive: bool = False) -> str:
         for file in files:
             source = _source_name(file)
             try:
-                text = _read_text_file(file)
-                if not text.strip():
-                    skipped.append(f"{source}（空文件）")
-                    continue
-                if len(text) > _MAX_INGEST_CHARS:
-                    skipped.append(f"{source}（超过 {_MAX_INGEST_CHARS} 字符）")
-                    continue
-                chunks += await kb.ingest(text, source=source, replace_source=True)
-                ingested += 1
+                count = await kb.ingest_document(file, source=source, replace_source=True)
+                if count:
+                    chunks += count
+                    ingested += 1
+                else:
+                    skipped.append(f"{source}（空文档）")
             except Exception as exc:  # 单个文件失败不应中断整批摄入
                 skipped.append(f"{source}（{type(exc).__name__}: {exc}）")
         return ingested, chunks, skipped
@@ -1775,7 +1885,7 @@ def knowledge_list() -> str:
     return "\n".join(lines)
 
 
-@register_tool(requires_approval=True)
+@register_tool(requires_approval=True, side_effect_kind="knowledge")
 def knowledge_delete(source: str) -> str:
     """按来源删除知识库中的全部片段（来源名可用 knowledge_list 查看）。"""
     source = (source or "").strip()

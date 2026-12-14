@@ -43,8 +43,8 @@ __version__ = "1.0.0"
 logging.getLogger("mini_agent").addHandler(logging.NullHandler())
 
 # 导入顺序：providers（无依赖）→ agent（触发工具注册）→ 基础设施 → 门面。
-from . import providers
-from . import agent
+from . import providers  # noqa: F401 - 导入即注册 provider
+from . import agent  # noqa: F401 - 导入即注册工具
 
 from .bus import InboundMessage, MessageBus, OutboundMessage
 from .channels import (

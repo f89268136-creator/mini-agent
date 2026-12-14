@@ -88,7 +88,10 @@ def _write_file(path: str, username: str, key: str) -> None:
     data = _read_file(path)
     data[username] = key
     parent = os.path.dirname(os.path.abspath(path)) or "."
-    os.makedirs(parent, exist_ok=True, mode=0o700)
+    existed = os.path.isdir(parent)
+    os.makedirs(parent, exist_ok=True)
+    if not existed and os.name != "nt":
+        os.chmod(parent, 0o700)
     fd, temp_path = tempfile.mkstemp(prefix=".credentials-", dir=parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:

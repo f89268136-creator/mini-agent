@@ -371,6 +371,7 @@ class SetupPageTests(unittest.IsolatedAsyncioTestCase):
             api_base=DASHSCOPE,
             sessions_dir=os.path.join(self.tmp.name, "sessions"),
             memory_dir=os.path.join(self.tmp.name, "memory"),
+            memory_backend="local",
             todos_dir=os.path.join(self.tmp.name, "todos"),
             channels=["web"],
             web_port=8767,
@@ -412,7 +413,7 @@ class SetupPageTests(unittest.IsolatedAsyncioTestCase):
     async def test_not_ready_redirects_and_stays_unready(self) -> None:
         status, headers, _ = await self.call("GET", "/")
         self.assertEqual(status, 302)
-        self.assertTrue(headers["Location"].endswith("/setup"))
+        self.assertTrue(headers["location"].endswith("/setup"))
         status, _, _ = await self.call("GET", "/healthz")
         self.assertEqual(status, 200)
         status, _, body = await self.call("GET", "/readyz")

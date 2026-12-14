@@ -52,6 +52,26 @@ class ToolTimeoutError(RuntimeError):
     """同步工具等待超时；线程可能仍在运行，副作用状态未知。"""
 
 
+class ToolBusinessError(RuntimeError):
+    """可预期的工具业务错误：应转成文本回灌模型，而不是让回合崩溃。"""
+
+
+_INTERNAL_EXCEPTIONS = (
+    TypeError,
+    AttributeError,
+    AssertionError,
+    ImportError,
+    NameError,
+)
+
+
+def is_tool_internal_error(exc: BaseException) -> bool:
+    """区分工具实现 bug 与业务失败；内部错误必须向上抛，不能被模型吞掉。"""
+    return isinstance(exc, _INTERNAL_EXCEPTIONS) and not isinstance(
+        exc, ToolTimeoutError
+    )
+
+
 _TOOL_TIMEOUT_FLAG: ContextVar[bool] = ContextVar(
     "mini_agent_tool_timeout", default=False
 )
@@ -76,6 +96,8 @@ class Tool:
     concurrency_safe: bool = False
     # 有副作用的工具（写文件、执行命令、删除知识库来源）：执行前需要用户确认。
     requires_approval: bool = False
+    # 副作用类型：file（可回滚）/ shell / network / knowledge / input / none。
+    side_effect_kind: str = "none"
 
     def is_available(self) -> bool:
         return self.available() if self.available is not None else True
@@ -104,7 +126,9 @@ class Tool:
             return "工具执行出错: 异步工具必须由 AgentRunner 执行"
         try:
             return self._render(self.func(**arguments))
-        except Exception as exc:  # 这里就是要兜住所有错误，反馈给模型
+        except Exception as exc:  # 业务错误转文本；实现 bug 向上抛
+            if is_tool_internal_error(exc):
+                raise
             return self._error(exc)
 
     async def arun_with_status(self, arguments: dict) -> tuple[bool, str]:
@@ -135,7 +159,10 @@ class Tool:
                 )
                 return True, rendered
             except Exception as exc:  # CancelledError 属于 BaseException，不会被吞掉
-                _TOOL_TIMEOUT_FLAG.set(isinstance(exc, ToolTimeoutError))
+                internal = is_tool_internal_error(exc)
+                _TOOL_TIMEOUT_FLAG.set(
+                    False if internal else isinstance(exc, ToolTimeoutError)
+                )
                 message = self._error(exc)
                 span.update(output=message, level="ERROR")
                 record_tool_call(
@@ -145,6 +172,9 @@ class Tool:
                     ok=False,
                     duration_ms=(time.perf_counter() - started) * 1000,
                 )
+                if internal:
+                    # 工具实现 bug 不能伪装成业务失败，交回合层处理。
+                    raise
                 return False, message
 
     async def _await_sync_tool(self, arguments: dict):
@@ -194,6 +224,7 @@ def register_tool(
     available: Callable[[], bool] | None = None,
     concurrency_safe: bool = False,
     requires_approval: bool = False,
+    side_effect_kind: str = "none",
     parameters: dict | None = None,
 ):
     """装饰器：把一个函数注册成工具。
@@ -222,6 +253,7 @@ def register_tool(
             is_async=inspect.iscoroutinefunction(fn),
             concurrency_safe=concurrency_safe,
             requires_approval=requires_approval,
+            side_effect_kind=side_effect_kind,
         )
         return fn
 

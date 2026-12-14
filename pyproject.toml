@@ -23,6 +23,10 @@ dependencies = [
     # 密钥默认存操作系统钥匙串（Windows 凭据管理器 / macOS Keychain）；
     # 缺少它时只能退回显式凭据文件，首启设置页会提示不可用。
     "keyring>=24,<27",
+    # Web 渠道使用 FastAPI + uvicorn；python-multipart 预留给表单上传。
+    "fastapi>=0.110,<1",
+    "uvicorn[standard]>=0.30,<1",
+    "python-multipart>=0.0.9,<1",
 ]
 
 [project.optional-dependencies]
@@ -45,10 +49,12 @@ packages = [
     "mini_agent.bus",
     "mini_agent.channels",
     "mini_agent.evals",
+    "mini_agent.mcp",
     "mini_agent.memory",
     "mini_agent.providers",
     "mini_agent.runtime",
     "mini_agent.session",
+    "mini_agent.state",
     "mini_agent.utils",
 ]
 

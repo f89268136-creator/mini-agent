@@ -39,7 +39,9 @@ logger = logging.getLogger(__name__)
 
 # 子代理不能再派生子代理：既避免无限递归，也避免一条任务树失控放大成本。
 # todo 工具也排除：子代理与父会话共用 session_key，写清单会覆盖父任务。
-_EXCLUDED_TOOLS = frozenset({"delegate", "spawn", "todo_write", "todo_read"})
+_EXCLUDED_TOOLS = frozenset(
+    {"delegate", "spawn", "todo_write", "todo_read", "request_human_decision"}
+)
 
 
 @dataclass(slots=True)
@@ -122,9 +124,36 @@ class SubagentManager:
         """当前活跃（运行 + 排队）的子代理数量。"""
         return len(self._live_ids)
 
-    def statuses(self) -> dict[str, SubagentStatus]:
-        """返回活跃状态的快照。"""
-        return dict(self._statuses)
+    def list_statuses(self, session_key: str | None = None) -> list[dict]:
+        """列出子代理任务摘要（可选按会话过滤），供 Web 任务面板展示。"""
+        now = time.monotonic()
+        items: list[dict] = []
+        for status in self._statuses.values():
+            if session_key is not None and status.session_key != session_key:
+                continue
+            items.append(
+                {
+                    "task_id": status.task_id,
+                    "label": status.label,
+                    "task": status.task[:200],
+                    "session_key": status.session_key or "",
+                    "phase": status.phase,
+                    "elapsed_seconds": round(
+                        (status.finished_at or now) - status.started_at, 1
+                    ),
+                    "error": status.error,
+                }
+            )
+        return sorted(items, key=lambda item: -item["elapsed_seconds"])
+
+    async def cancel_task(self, task_id: str) -> bool:
+        """取消单个后台子代理；不存在或已结束返回 False。"""
+        task = self._background.get(task_id)
+        if task is None or task.done():
+            return False
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        return True
 
     async def cancel_session(self, session_key: str) -> int:
         """取消某条父会话派生的全部后台子代理，返回取消数量。"""

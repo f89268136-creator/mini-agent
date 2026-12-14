@@ -30,6 +30,8 @@ from ..providers import LLMProvider
 from ..providers.base import DeltaCallback, Message, ToolCall, Usage
 from ..utils.tracing import observation, record_iteration, record_tool_call
 from .request import current_request_context
+from .interaction import InteractionRequest
+from .secret_guard import secret_guard_match
 from .tools import Tool, available_tools
 from .tools.policy import approval_required
 from .tools.registry import tool_timed_out
@@ -105,6 +107,12 @@ class AgentRunner:
         on_delta: DeltaCallback | None = None,
         on_event: EventCallback | None = None,
         usage: Usage | None = None,
+        on_step: Callable[[list[Message]], None] | None = None,
+        replay: dict[str, tuple[str, bool, str]] | None = None,
+        on_tool_end: Callable[[ToolCall, bool, str], None] | None = None,
+        answered: dict[str, str] | None = None,
+        on_reasoning: DeltaCallback | None = None,
+        temperature: float | None = None,
     ) -> str:
         """在 messages 上跑 ReAct 循环（会原地往 messages 里追加内容），返回最终文本。
 
@@ -119,10 +127,18 @@ class AgentRunner:
 
         ``on_event`` 接收工具开始/结束等结构化事件，供界面展示执行状态；
         ``usage`` 不为 None 时把每次模型调用的 token 用量累加进去。
+        ``on_step`` 在每个安全断点（模型回复后、工具结果回灌后）收到完整消息
+        快照，供回合日志落盘；进程崩溃后可从这里继续，而不是整轮重做。
         """
         tool_list = available_tools() if tools is None else list(tools)
         tool_map = {tool.name: tool for tool in tool_list}
         schemas = [tool.schema() for tool in tool_list]
+        # 续跑时消息里可能已经带了 tool 结果（账本/会话快照）；这些调用绝不再执行。
+        answered = {
+            message.tool_call_id: (message.content or "")
+            for message in messages
+            if message.role == "tool" and message.tool_call_id
+        }
         last_char = ""
 
         for index in range(self.max_iterations):
@@ -143,11 +159,15 @@ class AgentRunner:
                     await on_delta(delta)
 
                 # 1) 调模型（await：请求期间事件循环可以去处理别的会话的消息）
-                response = await self.provider.chat(
-                    messages,
-                    tools=schemas,
-                    on_delta=emit if on_delta is not None else None,
-                )
+                provider_kwargs: dict = {
+                    "tools": schemas,
+                    "on_delta": emit if on_delta is not None else None,
+                }
+                if on_reasoning is not None:
+                    provider_kwargs["on_reasoning"] = on_reasoning
+                if temperature is not None:
+                    provider_kwargs["temperature"] = temperature
+                response = await self.provider.chat(messages, **provider_kwargs)
                 if usage is not None and response.usage is not None:
                     usage.add(response.usage)
 
@@ -168,6 +188,7 @@ class AgentRunner:
                         tool_calls=response.tool_calls or None,
                     )
                 )
+                self._step(on_step, messages)
 
                 # 3) 判定一：没有工具调用 → 这一轮就是最终答案
                 if not response.has_tool_calls:
@@ -191,12 +212,29 @@ class AgentRunner:
 
                 # 4) 有工具调用 → 执行并把结果按原顺序回灌
                 results = await self._execute_calls(
-                    response.tool_calls, tool_map, on_event
+                    response.tool_calls,
+                    tool_map,
+                    on_event,
+                    replay=replay,
+                    on_tool_end=on_tool_end,
+                    answered=answered,
                 )
                 for call, result in zip(response.tool_calls, results):
                     messages.append(
                         Message(role="tool", content=result, tool_call_id=call.id)
                     )
+                for result in results:
+                    if result.startswith("__SCREENSHOT__:"):
+                        path = result.split("\n", 1)[0][len("__SCREENSHOT__:") :].strip()
+                        if path:
+                            messages.append(
+                                Message(
+                                    role="user",
+                                    content="这是当前屏幕截图。",
+                                    images=[path],
+                                )
+                            )
+                self._step(on_step, messages)
                 if on_delta is not None and iteration_text and last_char != "\n":
                     await emit("\n")
                 iteration.update(output=f"已执行 {len(results)} 个工具调用")
@@ -209,11 +247,28 @@ class AgentRunner:
             await emit(answer)
         return answer
 
+    @staticmethod
+    def _step(
+        on_step: Callable[[list[Message]], None] | None,
+        messages: list[Message],
+    ) -> None:
+        """断点写入失败不能把正在进行的回合带崩。"""
+        if on_step is None:
+            return
+        try:
+            on_step(messages)
+        except Exception:
+            logger.exception("回合断点写入失败，继续执行本轮")
+
     async def _execute_calls(
         self,
         calls: list[ToolCall],
         tool_map: dict[str, Tool],
         on_event: EventCallback | None,
+        *,
+        replay: dict[str, tuple[str, bool, str]] | None = None,
+        on_tool_end: Callable[[ToolCall, bool, str], None] | None = None,
+        answered: dict[str, str] | None = None,
     ) -> list[str]:
         """按"连续安全调用成段并发、其余作为屏障"执行一轮工具调用。
 
@@ -225,12 +280,29 @@ class AgentRunner:
         for batch in plan_tool_batches(calls, tool_map):
             if len(batch) == 1:
                 index = batch[0]
-                results[index] = await self._execute(calls[index], tool_map, on_event)
+                results[index] = await self._execute(
+                    calls[index],
+                    tool_map,
+                    on_event,
+                    replay=replay,
+                    on_tool_end=on_tool_end,
+                    answered=answered,
+                )
                 continue
             for start in range(0, len(batch), MAX_PARALLEL_TOOLS):
                 chunk = batch[start : start + MAX_PARALLEL_TOOLS]
                 rendered = await asyncio.gather(
-                    *(self._execute(calls[i], tool_map, on_event) for i in chunk)
+                    *(
+                        self._execute(
+                            calls[i],
+                            tool_map,
+                            on_event,
+                            replay=replay,
+                            on_tool_end=on_tool_end,
+                            answered=answered,
+                        )
+                        for i in chunk
+                    )
                 )
                 for index, text in zip(chunk, rendered):
                     results[index] = text
@@ -241,6 +313,10 @@ class AgentRunner:
         call: ToolCall,
         tool_map: dict[str, Tool],
         on_event: EventCallback | None,
+        *,
+        replay: dict[str, tuple[str, bool, str]] | None = None,
+        on_tool_end: Callable[[ToolCall, bool, str], None] | None = None,
+        answered: dict[str, str] | None = None,
     ) -> str:
         """执行单次工具调用：找工具 → 解析参数 → 审批 → 运行。"""
         started = time.perf_counter()
@@ -254,8 +330,34 @@ class AgentRunner:
                 "name": call.name,
                 "arguments": _safe_json(call.arguments),
                 "side_effect": side_effect,
+                "requires_approval": bool(tool.requires_approval) if tool else False,
+                "side_effect_kind": (
+                    tool.side_effect_kind if tool is not None else "unknown"
+                ),
             },
         )
+
+        existing = answered.get(call.id) if answered else None
+        if existing is not None:
+            # 消息里已有这次调用的结果（来自账本或会话快照）：直接回灌，绝不重复执行。
+            message = f"{existing}\n\n（该工具已有执行记录，本次续跑未重复执行）"
+            await self._finish_event(
+                on_event, call, True, message, started, side_effect=side_effect
+            )
+            return message
+
+        entry = replay.get(call.id) if replay else None
+        if entry is not None and entry[0] == call.name:
+            # 续跑：该调用在崩溃前已经执行过，直接回灌账本结果，绝不重放副作用。
+            ok, rendered = entry[1], entry[2]
+            message = (
+                f"{rendered}\n\n"
+                "（该工具在上次中断前已执行，本次续跑复用结果，未重复执行）"
+            )
+            await self._finish_event(
+                on_event, call, ok, message, started, side_effect=side_effect
+            )
+            return message
 
         if tool is None:
             message = f"工具执行出错: 没有名为 {call.name!r} 的工具"
@@ -267,7 +369,7 @@ class AgentRunner:
                 duration_ms=0.0,
             )
             await self._finish_event(
-                on_event, call, False, message, started, side_effect=side_effect
+                on_event, call, False, message, started, side_effect=side_effect, side_effect_kind="unknown"
             )
             return message
         try:
@@ -282,7 +384,7 @@ class AgentRunner:
                 duration_ms=0.0,
             )
             await self._finish_event(
-                on_event, call, False, message, started, side_effect=side_effect
+                on_event, call, False, message, started, side_effect=side_effect, side_effect_kind=tool.side_effect_kind
             )
             return message
         if not isinstance(arguments, dict):
@@ -295,9 +397,29 @@ class AgentRunner:
                 duration_ms=0.0,
             )
             await self._finish_event(
-                on_event, call, False, message, started, side_effect=side_effect
+                on_event, call, False, message, started, side_effect=side_effect, side_effect_kind=tool.side_effect_kind
             )
             return message
+
+        guard_reason = secret_guard_match(tool.name, arguments)
+        if guard_reason:
+            decision = await self._confirm_sensitive(tool, guard_reason)
+            if decision != "approved":
+                message = (
+                    "已拒绝访问敏感数据；请改用不含密钥、凭据的方式完成任务，"
+                    "或请用户手动提供所需信息。"
+                )
+                record_tool_call(
+                    name=call.name,
+                    arguments=call.arguments,
+                    result=message,
+                    ok=False,
+                    duration_ms=(time.perf_counter() - started) * 1000,
+                )
+                await self._finish_event(
+                    on_event, call, False, message, started, side_effect=side_effect, side_effect_kind=tool.side_effect_kind
+                )
+                return message
 
         if not await self._approved(tool, arguments):
             message = (
@@ -326,6 +448,11 @@ class AgentRunner:
         # Tool.arun_with_status 内部区分同步/协程：同步工具走 asyncio.to_thread，
         # 协程工具留在事件循环里 await。
         ok, rendered = await tool.arun_with_status(arguments)
+        if on_tool_end is not None:
+            try:
+                on_tool_end(call, ok, rendered)
+            except Exception:  # noqa: BLE001 - 账本失败不能影响工具结果
+                logger.exception("工具执行账本写入失败")
         side_effect_unknown = bool(side_effect and not ok and tool_timed_out())
         await self._finish_event(
             on_event,
@@ -334,9 +461,29 @@ class AgentRunner:
             rendered,
             started,
             side_effect=side_effect,
+            side_effect_kind=tool.side_effect_kind,
             side_effect_unknown=side_effect_unknown,
         )
         return rendered
+
+    @staticmethod
+    async def _confirm_sensitive(tool: Tool, reason: str) -> str:
+        """敏感数据访问确认；没有交互能力时按拒绝处理。"""
+        context = current_request_context()
+        ask = context.interaction if context is not None else None
+        if ask is None:
+            return "denied"
+        result = await ask(
+            InteractionRequest(
+                kind="sensitive_access",
+                title=f"是否允许访问敏感数据（{tool.name}）",
+                detail=f"命中原因：{reason}；不会把明文发送给模型或日志。",
+                risk="high",
+                scope_options=["once", "session"],
+                default_option="deny",
+            )
+        )
+        return getattr(result, "status", "denied")
 
     @staticmethod
     async def _approved(tool: Tool, arguments: dict) -> bool:
@@ -377,6 +524,7 @@ class AgentRunner:
         denied: bool = False,
         side_effect: bool = False,
         side_effect_unknown: bool = False,
+        side_effect_kind: str = "unknown",
     ) -> None:
         preview = result
         if len(preview) > _EVENT_RESULT_CHARS:
@@ -390,6 +538,7 @@ class AgentRunner:
                 "ok": ok,
                 "denied": denied,
                 "side_effect": side_effect,
+                "side_effect_kind": side_effect_kind,
                 "side_effect_unknown": side_effect_unknown,
                 "result": preview,
                 "duration_ms": round((time.perf_counter() - started) * 1000, 1),

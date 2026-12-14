@@ -64,6 +64,7 @@ def _scope_error() -> str:
     name="todo_write",
     parameters=_TODO_WRITE_PARAMETERS,
     available=_todo_available,
+    side_effect_kind="todo",
 )
 def todo_write(todos) -> str:
     """整体替换当前会话的任务清单。

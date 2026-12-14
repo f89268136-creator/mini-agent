@@ -1,8 +1,12 @@
-"""Web 渠道：内置单页聊天前端（HTTP + SSE）。
+"""Web 渠道：内置单页聊天前端（FastAPI + SSE），业务逻辑与传输层分离。
 
 它和 CLI/Echo 一样只是总线的一个"进出口"：浏览器 POST 消息 ->
 ``publish_inbound``；Agent 的流式增量与最终回复 -> SSE。会话键固定为
 ``web:<session>``，与 CLI 的 ``cli:local``、Echo 的 ``echo:peer:*`` 完全隔离。
+
+本模块只保留渠道业务能力（会话、记忆、清单、知识库、审批、任务、导出、
+上传与 OpenAI 兼容会话）；HTTP 路由在 :mod:`mini_agent.channels.web_app`，
+由 FastAPI + uvicorn 承载。路径与响应形状见 ``web_app.create_app``。
 
 安全边界（刻意保持最小）：
 
@@ -11,42 +15,16 @@
 - 页面内容全部经 HTML 转义后再渲染，不执行模型输出里的原始标签；
 - 请求体大小、会话 ID、同时打开的流数量都有上限。
 
-协议：
-
-    GET  /                      单页应用（未就绪时 302 到 /setup）
-    GET  /setup                 首启设置/修复页
-    GET  /healthz               存活探针（只要进程在就返回 200）
-    GET  /readyz                就绪探针（未配置完成时 503）
-    GET  /api/status            运行时信息（模型、记忆/清单开关等）
-    GET  /api/setup             设置页状态（不含密钥）
-    POST /api/setup             保存模型/端点/密钥（需要一次性令牌）
-    POST /api/setup/test        测试连接（需要一次性令牌，不保存）
-    GET  /api/config            可运行时修改的配置项（不含密钥）
-    POST /api/config            校验、持久化并热应用配置
-    GET  /api/history?session=  会话历史（含引用、工具记录与用量）
-    GET  /api/memory?session=   当前会话长期记忆
-    GET  /api/todos?session=    当前会话任务清单
-    GET  /api/sessions          服务端会话列表（标题、更新时间、消息数、是否运行中）
-    GET  /api/knowledge         知识库来源与索引概况
-    GET  /api/stream?session=   SSE：ready / delta / tool / approval / final / stopped
-    POST /api/message           {session, text} -> 发布一条入站消息
-    POST /api/stop              {session} -> 停止当前生成
-    POST /api/quit              {confirm: true} -> 请求 CLI 优雅停机
-    POST /api/approval          {approval_id, approved} -> 确认/拒绝副作用工具
-    POST /api/session/delete    {session} -> 删除会话、记忆与任务清单
-    POST /api/knowledge/import  {name, content} -> 导入或替换文档
-    POST /api/knowledge/delete  {source} -> 删除文档
-    POST /api/knowledge/reindex {} -> 按当前嵌入模型重建向量
-
-设置接口的安全约束：只绑定回环地址；令牌由启动时生成的随机串提供，
-经 URL fragment 交给页面（不出现在访问日志里），POST 时放在
-``X-Setup-Token`` 头；保存成功后立即失效；密钥不回显、不写日志、不进配置。
+设置接口的安全约束：令牌由启动时生成的随机串提供，经 URL fragment 交给页面
+（不出现在访问日志里），POST 时放在 ``X-Setup-Token`` 头；保存成功后立即失效；
+密钥不回显、不写日志、不进配置。
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -54,27 +32,37 @@ import queue
 import re
 import secrets
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+import time
+from pathlib import Path
 
 from ..bus import InboundMessage, MessageBus, OutboundMessage
-from ..config import ConfigError
-from ..utils import credentials
+from ..session.export import (
+    BundleExistsError,
+    build_bundle,
+    decode_messages,
+    validate_bundle,
+)
+from ..agent.tools.policy import workspace_root
 from .base import Channel
 
 logger = logging.getLogger(__name__)
 
-_SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-_MAX_BODY_BYTES = 128 * 1024
+_MAX_IMAGE_BYTES = 8 * 1024 * 1024
+_UPLOAD_DIRNAME = ".mini_agent_uploads"
+_UPLOAD_ID_RE = re.compile(r"^[a-f0-9]{24}\.(png|jpe?g|gif|webp)$")
+_IMAGE_MIME = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+}
 _MAX_UPLOAD_BYTES = 6 * 1024 * 1024
-_MAX_UPLOAD_CHARS = 2_000_000
 # 超限请求体最多丢弃到这个大小；再大就直接断开，避免被 Content-Length 拖住。
-_MAX_DRAIN_BYTES = _MAX_UPLOAD_BYTES + 1024 * 1024
 _MAX_APPROVAL_ARGS_CHARS = 4_000
 _MAX_EVENT_BACKLOG = 512
 _MAX_STREAMS = 64
 _MAX_PANEL_ITEMS = 200
-_SSE_PING_SECONDS = 15.0
 _HISTORY_TIMEOUT = 5.0
 _PUBLISH_TIMEOUT = 5.0
 _SETUP_TIMEOUT = 40.0
@@ -117,16 +105,32 @@ class WebChannel(Channel):
     name = "web"
 
     def __init__(
-        self, bus: MessageBus, port: int = 8767, host: str = "127.0.0.1"
+        self,
+        bus: MessageBus,
+        port: int = 8767,
+        host: str = "127.0.0.1",
+        *,
+        allow_remote: bool = False,
+        auth_token: str = "",
+        public_hosts: list[str] | None = None,
     ) -> None:
         super().__init__(bus)
-        if host not in _LOOPBACK_HOSTS:
+        if host not in _LOOPBACK_HOSTS and not allow_remote:
             raise ValueError(
-                "Web 渠道没有登录鉴权，只允许监听回环地址（127.0.0.1 / ::1）"
+                "Web 渠道没有登录鉴权，默认只允许回环地址；"
+                "容器/反代部署请显式设置 web_allow_remote=true"
             )
         self.host = host
         self.port = port
-        self._server: ThreadingHTTPServer | None = None
+        self._allow_remote = bool(allow_remote) or host not in _LOOPBACK_HOSTS
+        self._auth_token = (auth_token or "").strip()
+        self._public_hosts = [
+            item.strip().lower()
+            for item in (public_hosts or [])
+            if isinstance(item, str) and item.strip()
+        ]
+        self._server: object | None = None
+        self._bound_port = 0
         self._thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._index_bytes = b""
@@ -157,12 +161,17 @@ class WebChannel(Channel):
         self._on_config = None
         # 停机回调由 CLI 注入；库模式直接使用 WebChannel 时没有该入口。
         self._on_quit = None
+        # OpenAI 兼容 API 的可选 bearer token；空表示只靠回环 + Host/Origin 防护。
+        self._api_token = ""
+        self._vision_enabled = False
 
         # sender(session id) -> 打开的 SSE 连接队列；同一会话可以开多个标签页。
         self._subs: dict[str, set[queue.Queue]] = {}
         self._subs_lock = threading.Lock()
         # approval_id -> Future；只在事件循环线程里读写。
         self._approvals: dict[str, asyncio.Future[bool]] = {}
+        # interaction request_id -> Future[dict]；结构化人工决策。
+        self._interactions: dict[str, asyncio.Future[dict]] = {}
 
     # ------------------------------------------------------------------
     # 装配与生命周期
@@ -187,6 +196,8 @@ class WebChannel(Channel):
         on_test=None,
         config_snapshot=None,
         on_config=None,
+        api_bearer_token: str = "",
+        vision_enabled: bool = False,
     ) -> None:
         """注入只读查询依赖与首启设置回调；由 MiniBot 在渠道创建后调用。"""
         self._sessions = sessions
@@ -206,6 +217,8 @@ class WebChannel(Channel):
         self._on_test = on_test
         self._config_snapshot = config_snapshot
         self._on_config = on_config
+        self._api_token = (api_bearer_token or "").strip()
+        self._vision_enabled = bool(vision_enabled)
 
     def update_model(self, model: str, max_input_chars: int | None = None) -> None:
         """热更新展示用的模型信息（保存首启设置后调用）。"""
@@ -290,13 +303,23 @@ class WebChannel(Channel):
     @property
     def bound_port(self) -> int:
         """实际监听端口；测试里用 0 让系统分配时也能拿到真实值。"""
-        if self._server is not None:
-            return int(self._server.server_address[1])
-        return self.port
+        return int(self._bound_port or self.port)
 
     @property
     def stopping(self) -> bool:
         return self._stopping
+
+    @property
+    def allow_remote(self) -> bool:
+        return self._allow_remote
+
+    @property
+    def auth_token(self) -> str:
+        return self._auth_token
+
+    @property
+    def public_hosts(self) -> list[str]:
+        return list(self._public_hosts)
 
     @property
     def max_input_chars(self) -> int:
@@ -324,16 +347,48 @@ class WebChannel(Channel):
 
         self._setup_token = secrets.token_urlsafe(32)
         self._stopping = False
-        server = _WebServer((self.host, self.port), _WebRequestHandler)
-        server.channel = self
+
+        from .web_app import create_app
+
+        import uvicorn
+
+        app = create_app(self)
+        config = uvicorn.Config(
+            app,
+            host=self.host,
+            port=self.port,
+            log_level="warning",
+            access_log=False,
+            lifespan="off",
+            timeout_graceful_shutdown=2,
+            server_header=False,
+            date_header=False,
+        )
+        server = uvicorn.Server(config)
         self._server = server
         self._thread = threading.Thread(
-            target=server.serve_forever,
-            kwargs={"poll_interval": 0.2},
+            target=server.run,
             name="mini-agent-web",
             daemon=True,
         )
         self._thread.start()
+        deadline = time.monotonic() + 10.0
+        while not server.started:
+            if time.monotonic() > deadline:
+                server.should_exit = True
+                raise RuntimeError("Web 服务启动超时")
+            await asyncio.sleep(0.05)
+        try:
+            self._bound_port = int(server.servers[0].sockets[0].getsockname()[1])
+        except Exception:
+            self._bound_port = self.port
+        if self._allow_remote and not self._auth_token:
+            logger.warning(
+                "Web 已允许远程访问但未设置 web_auth_token；"
+                "请确保反向代理负责认证，或配置 web_auth_token 后重启"
+            )
+        if self._auth_token:
+            logger.info("Web 访问令牌已启用；首次访问请用 ?token=... 写入 cookie")
         logger.info("Web 前端已启动: http://%s:%d", self.host, self.bound_port)
 
     async def stop(self) -> None:
@@ -349,11 +404,14 @@ class WebChannel(Channel):
                 stream.put_nowait(None)
 
         self._server = None
-        await asyncio.to_thread(server.shutdown)
-        server.server_close()
+        try:
+            server.should_exit = True
+        except Exception:
+            logger.debug("通知 uvicorn 停机失败", exc_info=True)
         thread, self._thread = self._thread, None
         if thread is not None:
-            await asyncio.to_thread(thread.join, 2.0)
+            await asyncio.to_thread(thread.join, 10.0)
+        self._bound_port = 0
         logger.info("Web 前端已停止")
 
     def set_quit_handler(self, handler) -> None:
@@ -373,22 +431,40 @@ class WebChannel(Channel):
     # ------------------------------------------------------------------
     # 总线
     # ------------------------------------------------------------------
-    def publish(self, session: str, text: str) -> None:
+    def publish(
+        self,
+        session: str,
+        text: str,
+        images: list[str] | None = None,
+        temperature: float | None = None,
+        workspace: str | None = None,
+        request_id: str = "",
+    ) -> None:
         """HTTP 线程调用：把一条消息发布进总线，最多等待 5 秒。"""
         loop = self._loop
         if loop is None or loop.is_closed():
             raise RuntimeError("Web 服务尚未启动")
-        future = asyncio.run_coroutine_threadsafe(
-            self.bus.publish_inbound(
+        key = self.session_key(session)
+        sessions = self._sessions
+
+        async def deliver() -> None:
+            if workspace and sessions is not None and hasattr(
+                sessions, "move_session"
+            ):
+                sessions.move_session(key, workspace)
+            await self.bus.publish_inbound(
                 InboundMessage(
                     channel=self.name,
                     sender=session,
                     text=text,
-                    session_key_override=self.session_key(session),
+                    images=list(images or []),
+                    temperature=temperature,
+                    session_key_override=key,
+                    request_id=request_id,
                 )
-            ),
-            loop,
-        )
+            )
+
+        future = asyncio.run_coroutine_threadsafe(deliver(), loop)
         future.result(timeout=_PUBLISH_TIMEOUT)
 
     async def send(self, msg: OutboundMessage) -> None:
@@ -481,6 +557,63 @@ class WebChannel(Channel):
             timeout=_PUBLISH_TIMEOUT
         )
 
+    async def request_interaction(self, *, session_key: str, sender: str, request):
+        """把结构化人工决策推给浏览器，等待用户选择或超时。"""
+        from ..agent.interaction import InteractionResult
+
+        session = self._session_part(session_key)
+        loop = self._loop or asyncio.get_running_loop()
+        request_id = getattr(request, "request_id", "") or secrets.token_urlsafe(12)
+        request.request_id = request_id
+        future: asyncio.Future[dict] = loop.create_future()
+        self._interactions[request_id] = future
+        self._fanout(
+            session,
+            {
+                "type": "interaction",
+                "request_id": request_id,
+                "kind": request.kind,
+                "title": request.title,
+                "detail": request.detail,
+                "options": request.options,
+                "allow_free_text": request.allow_free_text,
+                "risk": request.risk,
+                "scope_options": request.scope_options,
+                "timeout": request.timeout,
+                "session": session,
+            },
+        )
+        try:
+            data = await asyncio.wait_for(future, timeout=request.timeout)
+        except asyncio.TimeoutError:
+            return InteractionResult(request_id, "timeout", text="等待用户确认超时。")
+        finally:
+            self._interactions.pop(request_id, None)
+        return InteractionResult(
+            request_id,
+            str(data.get("status") or "denied"),
+            selected=data.get("selected"),
+            text=data.get("text"),
+            remember=str(data.get("remember") or "once"),
+        )
+
+    def resolve_interaction(self, request_id: str, payload: dict) -> bool:
+        """HTTP 线程调用：把结构化决策结果送回事件循环。"""
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return False
+
+        async def resolve() -> bool:
+            future = self._interactions.get(request_id)
+            if future is None or future.done():
+                return False
+            future.set_result(dict(payload))
+            return True
+
+        return asyncio.run_coroutine_threadsafe(resolve(), loop).result(
+            timeout=_PUBLISH_TIMEOUT
+        )
+
     async def stop_generation(self, session: str) -> bool:
         loop_ref = self._loop_ref
         if loop_ref is None:
@@ -500,6 +633,27 @@ class WebChannel(Channel):
     # ------------------------------------------------------------------
     def status(self) -> dict:
         readiness = self._readiness()
+        loop_ref = self._loop_ref
+        stats: dict = {}
+        live: list = []
+        resume_enabled = False
+        if loop_ref is not None:
+            try:
+                stats = loop_ref.stats()
+            except Exception:
+                logger.exception("读取运行指标失败")
+            try:
+                live = loop_ref.live_status()
+                resume_enabled = bool(getattr(loop_ref, "resume_enabled", False))
+            except Exception:
+                logger.exception("读取实时回合状态失败")
+        journal = getattr(loop_ref, "run_journal", None)
+        session_backend = "sqlite" if journal is not None else "jsonl"
+        state_db = (
+            str(getattr(getattr(journal, "db", None), "path", ""))
+            if journal is not None
+            else ""
+        )
         knowledge_stats = None
         if self._knowledge is not None:
             try:
@@ -517,7 +671,9 @@ class WebChannel(Channel):
             "knowledge_enabled": self._knowledge is not None,
             "knowledge": knowledge_stats,
             "session_key_prefix": "web:",
-            "loopback_only": True,
+            "loopback_only": not self._allow_remote,
+            "web_host": self.host,
+            "web_auth_required": bool(self._auth_token),
             "approval_timeout": self._approval_timeout,
             "policy": self._policy_info,
             "disclosure": self._disclosure,
@@ -525,6 +681,50 @@ class WebChannel(Channel):
             "ready": bool(readiness.get("ready")),
             "setup_required": not bool(readiness.get("ready")),
             "readiness": readiness.get("status"),
+            "stats": stats,
+            "live": live,
+            "resume_enabled": resume_enabled,
+            "vision_enabled": self._vision_enabled,
+            "session_backend": session_backend,
+            "state_db": state_db,
+        }
+
+    def runs(self, session: str | None = None, limit: int = 20) -> list[dict]:
+        """最近的回合账本：状态、耗时、工具数、错误原因。"""
+        journal = getattr(self._loop_ref, "run_journal", None)
+        if journal is None:
+            return []
+        key = self.session_key(session) if session else None
+        try:
+            records = journal.recent(key, max(1, min(int(limit), 100)))
+        except Exception:
+            logger.exception("读取回合账本失败")
+            return []
+        return [
+            {
+                "run_id": record.run_id,
+                "session": self._session_part(record.session_key),
+                "status": record.status,
+                "created_at": record.created_at,
+                "updated_at": record.updated_at,
+                "iterations": record.iterations,
+                "tool_count": record.tool_count,
+                "usage": record.usage,
+                "answer": (record.answer or "")[:2_000],
+                "error": record.error,
+            }
+            for record in records
+        ]
+
+    def metrics(self) -> dict:
+        """单进程运行指标 + 实时回合；用于 curl/监控采集。"""
+        loop_ref = self._loop_ref
+        if loop_ref is None:
+            return {"service": "mini_agent", "stats": {}, "live": []}
+        return {
+            "service": "mini_agent",
+            "stats": loop_ref.stats(),
+            "live": loop_ref.live_status(),
         }
 
     def history(self, session: str) -> list[dict[str, object]]:
@@ -577,12 +777,18 @@ class WebChannel(Channel):
                 if int(item.get("messages") or 0) <= 0:
                     continue
                 key = str(item.get("key", ""))
+                record = sessions.get_or_create(key)
+                if not any(
+                    message.role != "system" for message in record.messages
+                ):
+                    continue
                 result.append(
                     {
                         "session": self._session_part(key),
                         "title": item.get("title") or "新对话",
                         "updated_at": item.get("updated_at") or "",
                         "messages": int(item.get("messages") or 0),
+                        "workspace": str(item.get("workspace") or "default"),
                         "running": self._turn_running(key),
                     }
                 )
@@ -590,6 +796,105 @@ class WebChannel(Channel):
 
         future = asyncio.run_coroutine_threadsafe(load(), loop)
         return future.result(timeout=_HISTORY_TIMEOUT)
+
+    def _session_op(self, func, *args):
+        sessions = self._sessions
+        loop = self._loop
+        if sessions is None or loop is None or loop.is_closed():
+            raise RuntimeError("会话存储未启用")
+        if not hasattr(sessions, "list_workspaces"):
+            raise RuntimeError("当前会话后端不支持工作区")
+
+        async def run():
+            return func(*args)
+
+        future = asyncio.run_coroutine_threadsafe(run(), loop)
+        return future.result(timeout=_HISTORY_TIMEOUT)
+
+    def workspace_overview(self) -> dict:
+        sessions = self._sessions
+        if sessions is None or not hasattr(sessions, "list_workspaces"):
+            return {
+                "enabled": False,
+                "default": "default",
+                "workspaces": [{"id": "default", "name": "默认工作区", "sessions": 0}],
+            }
+        try:
+            workspaces = self._session_op(sessions.list_workspaces)
+        except TimeoutError:
+            raise
+        except Exception:
+            logger.exception("读取工作区失败")
+            workspaces = [{"id": "default", "name": "默认工作区", "sessions": 0}]
+        return {"enabled": True, "default": "default", "workspaces": workspaces}
+
+    def create_workspace(self, name: str) -> dict:
+        sessions = self._sessions
+        if sessions is None:
+            raise RuntimeError("会话存储未启用")
+        return self._session_op(sessions.create_workspace, name)
+
+    def rename_workspace(self, workspace: str, name: str) -> dict:
+        sessions = self._sessions
+        if sessions is None:
+            raise RuntimeError("会话存储未启用")
+        return self._session_op(sessions.rename_workspace, workspace, name)
+
+    def delete_workspace(self, workspace: str) -> dict:
+        sessions = self._sessions
+        if sessions is None:
+            raise RuntimeError("会话存储未启用")
+        items = self._session_op(sessions.list_sessions, "web:")
+        keys = [
+            str(item.get("key", ""))
+            for item in items
+            if str(item.get("workspace") or "default") == workspace
+        ]
+        for key in keys:
+            if self._turn_running(key):
+                raise RuntimeError(f"会话 {self._session_part(key)} 正在生成，无法删除工作区")
+        removed = self._session_op(sessions.delete_workspace, workspace)
+        return {"ok": True, "workspace": workspace, "sessions_removed": removed}
+
+    def move_session(self, session: str, workspace: str) -> dict:
+        sessions = self._sessions
+        if sessions is None:
+            raise RuntimeError("会话存储未启用")
+        key = self.session_key(session)
+        self._session_op(sessions.move_session, key, workspace)
+        return {"ok": True, "session": session, "workspace": workspace}
+
+    def subagents_enabled(self) -> bool:
+        """是否装配了子代理管理器（决定任务面板是否可用）。"""
+        loop_ref = self._loop_ref
+        return loop_ref is not None and getattr(loop_ref, "subagents", None) is not None
+
+    def tasks(self, session: str) -> list[dict]:
+        """某会话的后台子代理任务；桥接到事件循环读取，避免跨线程迭代。"""
+        loop = self._loop
+        manager = getattr(self._loop_ref, "subagents", None)
+        if manager is None or loop is None or loop.is_closed():
+            return []
+        key = self.session_key(session)
+
+        async def load() -> list[dict]:
+            return manager.list_statuses(key)
+
+        future = asyncio.run_coroutine_threadsafe(load(), loop)
+        return future.result(timeout=_HISTORY_TIMEOUT)
+
+    def cancel_task(self, task_id: str) -> bool:
+        """HTTP 线程调用：取消单个后台子代理任务。"""
+        loop = self._loop
+        manager = getattr(self._loop_ref, "subagents", None)
+        if manager is None or loop is None or loop.is_closed():
+            return False
+
+        async def cancel() -> bool:
+            return await manager.cancel_task(task_id)
+
+        future = asyncio.run_coroutine_threadsafe(cancel(), loop)
+        return bool(future.result(timeout=_PUBLISH_TIMEOUT))
 
     async def delete_session(self, session: str) -> dict[str, int | bool]:
         """删除会话正文、长期记忆与任务清单；先停止该会话的进行中回合。"""
@@ -615,6 +920,117 @@ class WebChannel(Channel):
             "memory_removed": memory,
             "todos_removed": todos,
         }
+
+    def save_image_upload(self, filename: str, data: bytes) -> dict:
+        """保存一张上传图片；返回可放进消息的 id。"""
+        suffix = Path(filename).suffix.lower()
+        if suffix not in _IMAGE_MIME:
+            raise ValueError(f"不支持的图片格式 {suffix or '(无扩展名)'}")
+        if not data:
+            raise ValueError("图片内容为空")
+        if len(data) > _MAX_IMAGE_BYTES:
+            raise ValueError(
+                f"图片超过 {_MAX_IMAGE_BYTES // (1024 * 1024)} MB 上限"
+            )
+        directory = workspace_root() / _UPLOAD_DIRNAME
+        directory.mkdir(parents=True, exist_ok=True)
+        upload_id = f"{hashlib.sha256(data).hexdigest()[:24]}{suffix}"
+        (directory / upload_id).write_bytes(data)
+        return {"id": upload_id, "bytes": len(data)}
+
+    def image_upload_path(self, upload_id: str) -> Path:
+        """把上传 id 解析为工作区内的图片路径；非法 id 直接拒绝。"""
+        if not isinstance(upload_id, str) or not _UPLOAD_ID_RE.match(upload_id):
+            raise ValueError("upload id 不合法")
+        path = workspace_root() / _UPLOAD_DIRNAME / upload_id
+        if not path.is_file():
+            raise FileNotFoundError(upload_id)
+        return path
+
+    @property
+    def api_token(self) -> str:
+        return self._api_token
+
+    async def api_chat(self, text: str, session: str, on_delta=None):
+        """OpenAI API 回合：复用 AgentLoop 的会话/工具/限流链路。"""
+        loop_ref = self._loop_ref
+        if loop_ref is None:
+            raise RuntimeError("AgentLoop 未装配，OpenAI API 不可用")
+        return await loop_ref.handle_text(
+            channel="api",
+            sender=session,
+            text=text,
+            session_key=f"api:{session}",
+            on_delta=on_delta,
+        )
+
+    def export_session(self, session: str) -> dict:
+        """导出会话正文、摘要、记忆与清单为单个 bundle（只读）。"""
+        sessions = self._sessions
+        loop = self._loop
+        if sessions is None or loop is None or loop.is_closed():
+            raise RuntimeError("会话存储未启用")
+        key = self.session_key(session)
+
+        async def build() -> dict:
+            record = sessions.get_or_create(key)
+            if len(record.messages) <= 1 and not getattr(record, "summary", ""):
+                raise ValueError("会话为空或不存在")
+            memory = self._memory.entries(key) if self._memory is not None else []
+            todos = self._todos.items(key) if self._todos is not None else []
+            return build_bundle(key, record, memory, todos)
+
+        future = asyncio.run_coroutine_threadsafe(build(), loop)
+        return future.result(timeout=_HISTORY_TIMEOUT)
+
+    def import_session(
+        self, session: str, bundle: dict, *, overwrite: bool = False
+    ) -> dict:
+        """把 bundle 导入为指定会话；覆盖时需要显式 overwrite。"""
+        data = validate_bundle(bundle)
+        messages, summary, summary_messages = decode_messages(data["session"])
+        sessions = self._sessions
+        loop = self._loop
+        if sessions is None or loop is None or loop.is_closed():
+            raise RuntimeError("会话存储未启用")
+        key = self.session_key(session)
+
+        async def run() -> dict:
+            if sessions.exists(key) and not overwrite:
+                raise BundleExistsError(
+                    "目标会话已存在；如需覆盖请设置 overwrite=true"
+                )
+            await sessions.import_session(
+                key,
+                messages,
+                summary=summary,
+                summary_messages=summary_messages,
+            )
+            memory_count = 0
+            if self._memory is not None:
+                await asyncio.to_thread(self._memory.clear, key)
+                for entry in data.get("memory") or []:
+                    text = str(entry.get("text") or "")
+                    if text.strip():
+                        await asyncio.to_thread(self._memory.add, key, text)
+                        memory_count += 1
+            todo_count = 0
+            if self._todos is not None:
+                await asyncio.to_thread(self._todos.clear, key)
+                raw = data.get("todos") or []
+                if raw:
+                    items = await asyncio.to_thread(self._todos.write, key, raw)
+                    todo_count = len(items)
+            return {
+                "ok": True,
+                "session": session,
+                "messages": len(messages),
+                "memory": memory_count,
+                "todos": todo_count,
+            }
+
+        future = asyncio.run_coroutine_threadsafe(run(), loop)
+        return future.result(timeout=max(_HISTORY_TIMEOUT, 20.0))
 
     # ------------------------------------------------------------------
     # 知识库管理
@@ -685,6 +1101,76 @@ class WebChannel(Channel):
             for entry in reversed(entries[-_MAX_PANEL_ITEMS:])
         ]
 
+    def _memory_scope_keys(self, session: str, scope: str) -> list[tuple[str, str]]:
+        loop_ref = self._loop_ref
+        user_id = getattr(loop_ref, "memory_user_id", "local") if loop_ref else "local"
+        keys = {
+            "session": [("当前会话", self.session_key(session))],
+            "user": [("用户级", f"user:{user_id}")],
+            "all": [
+                ("当前会话", self.session_key(session)),
+                ("用户级", f"user:{user_id}"),
+            ],
+        }
+        return keys.get(scope, keys["session"])
+
+    def user_memory_entries(self, session: str) -> list[dict[str, str]] | None:
+        store = self._memory
+        if store is None:
+            return None
+        loop_ref = self._loop_ref
+        user_id = getattr(loop_ref, "memory_user_id", "local") if loop_ref else "local"
+        entries = store.entries(f"user:{user_id}")
+        return [
+            {"id": entry.id, "text": entry.text, "created_at": entry.created_at}
+            for entry in reversed(entries[-_MAX_PANEL_ITEMS:])
+        ]
+
+    def delete_memory(self, session: str, entry_id: str, scope: str = "session") -> bool:
+        store = self._memory
+        if store is None:
+            return False
+        for _label, key in self._memory_scope_keys(session, scope):
+            if store.remove(key, entry_id):
+                return True
+        return False
+
+    def clear_memory(self, session: str, scope: str = "session") -> int:
+        store = self._memory
+        if store is None:
+            return 0
+        removed = 0
+        for _label, key in self._memory_scope_keys(session, scope):
+            removed += store.clear(key)
+        return removed
+
+    def cleanup_memory(self, session: str, scope: str = "all") -> dict[str, object]:
+        """清理重复/空记忆：同一作用域内按规范化文本保留最新一条。"""
+        from ..memory.store import normalize_text
+
+        store = self._memory
+        if store is None:
+            return {"removed": 0, "remaining": 0, "scopes": {}}
+        removed = 0
+        remaining = 0
+        scopes: dict[str, int] = {}
+        for label, key in self._memory_scope_keys(session, scope):
+            entries = store.entries(key)
+            seen: set[str] = set()
+            scope_removed = 0
+            # 从新到旧保留，删除更早的重复项与空项。
+            for entry in reversed(entries):
+                normalized = normalize_text(entry.text)
+                if not normalized or normalized in seen:
+                    if store.remove(key, entry.id):
+                        scope_removed += 1
+                    continue
+                seen.add(normalized)
+            scopes[label] = scope_removed
+            removed += scope_removed
+            remaining += len(store.entries(key))
+        return {"removed": removed, "remaining": remaining, "scopes": scopes}
+
     def todo_items(self, session: str) -> list[dict[str, str]] | None:
         store = self._todos
         if store is None:
@@ -718,659 +1204,3 @@ class WebChannel(Channel):
             group.discard(stream)
             if not group:
                 self._subs.pop(session, None)
-
-
-class _WebServer(ThreadingHTTPServer):
-    daemon_threads = True
-    allow_reuse_address = True
-    channel: WebChannel
-
-
-class _WebRequestHandler(BaseHTTPRequestHandler):
-    server_version = "mini-agent-web"
-    sys_version = ""
-    protocol_version = "HTTP/1.1"
-
-    @property
-    def channel(self) -> WebChannel:
-        return self.server.channel  # type: ignore[attr-defined]
-
-    def log_message(self, fmt: str, *args) -> None:
-        logger.debug("web %s - %s", self.address_string(), fmt % args)
-
-    # ------------------------------------------------------------------
-    # 路由
-    # ------------------------------------------------------------------
-    def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler 约定
-        if not self._guard():
-            return
-        parsed = urlparse(self.path)
-        path = parsed.path
-        try:
-            if path in ("/", "/index.html"):
-                if self.channel.ready:
-                    self._send_index()
-                else:
-                    self._send_redirect("/setup")
-            elif path == "/setup":
-                self._send_setup_page()
-            elif path == "/healthz":
-                self._send_json(200, {"ok": True, "service": "mini_agent"})
-            elif path == "/readyz":
-                self._send_ready()
-            elif path == "/favicon.ico":
-                self._send_status(204)
-            elif path == "/api/status":
-                self._send_json(200, self.channel.status())
-            elif path == "/api/config":
-                self._send_json(200, self.channel.config_overview())
-            elif path == "/api/setup":
-                self._send_setup_state()
-            elif path == "/api/history":
-                self._send_history(parsed)
-            elif path == "/api/memory":
-                self._send_memory(parsed)
-            elif path == "/api/todos":
-                self._send_todos(parsed)
-            elif path == "/api/sessions":
-                self._send_sessions()
-            elif path == "/api/knowledge":
-                self._send_json(200, self.channel.knowledge_overview())
-            elif path == "/api/stream":
-                self._stream(parsed)
-            else:
-                self._send_json(404, {"error": "接口不存在"})
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-        except Exception:  # noqa: BLE001 - 单个请求失败不能拖垮服务
-            logger.exception("Web 请求处理失败: %s", path)
-            with contextlib.suppress(Exception):
-                self._send_json(500, {"error": "服务器内部错误"})
-
-    def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler 约定
-        try:
-            if not self._guard():
-                return
-            path = urlparse(self.path).path
-            try:
-                if path == "/api/message":
-                    self._handle_message()
-                elif path == "/api/stop":
-                    self._handle_stop()
-                elif path == "/api/quit":
-                    self._handle_quit()
-                elif path == "/api/approval":
-                    self._handle_approval()
-                elif path == "/api/session/delete":
-                    self._handle_session_delete()
-                elif path == "/api/knowledge/import":
-                    self._handle_knowledge_import()
-                elif path == "/api/knowledge/delete":
-                    self._handle_knowledge_delete()
-                elif path == "/api/knowledge/reindex":
-                    self._handle_knowledge_reindex()
-                elif path == "/api/config":
-                    self._handle_config_post()
-                elif path == "/api/setup":
-                    self._handle_setup_post("save")
-                elif path == "/api/setup/test":
-                    self._handle_setup_post("test")
-                else:
-                    self._send_json(404, {"error": "接口不存在"})
-            except (BrokenPipeError, ConnectionResetError):
-                pass
-            except Exception:  # noqa: BLE001 - 单个请求失败不能拖垮服务
-                logger.exception("Web 请求处理失败: %s", path)
-                with contextlib.suppress(Exception):
-                    self._send_json(500, {"error": "服务器内部错误"})
-        finally:
-            # 被拒绝的请求（令牌/来源校验失败）没有解析请求体；不丢弃会让
-            # keep-alive 连接里的残余字节污染下一个请求，Windows 上还会 RST。
-            self._drain_body()
-
-    def _handle_message(self) -> None:
-        if not self.channel.ready:
-            self._send_json(
-                409, {"error": "尚未完成配置，请先在设置页完成配置", "setup": "/setup"}
-            )
-            return
-        payload = self._read_json()
-        if payload is None:
-            return
-        session = payload.get("session")
-        text = payload.get("text")
-        if not isinstance(session, str) or not _SESSION_RE.match(session):
-            self._send_json(
-                400, {"error": "session 必须是 1-64 位字母、数字、下划线或连字符"}
-            )
-            return
-        if not isinstance(text, str) or not text.strip():
-            self._send_json(400, {"error": "消息不能为空"})
-            return
-        if len(text) > self.channel.max_input_chars:
-            self._send_json(
-                413,
-                {
-                    "error": f"消息过长：{len(text)} 字符，"
-                    f"上限 {self.channel.max_input_chars} 字符"
-                },
-            )
-            return
-        try:
-            self.channel.publish(session, text)
-        except TimeoutError:
-            self._send_json(429, {"error": "服务繁忙，请稍后重试"})
-            return
-        except RuntimeError as exc:
-            self._send_json(503, {"error": str(exc)})
-            return
-        self._send_json(202, {"ok": True, "session": session})
-
-    def _handle_stop(self) -> None:
-        payload = self._read_json()
-        if payload is None:
-            return
-        session = payload.get("session")
-        if not isinstance(session, str) or not _SESSION_RE.match(session):
-            self._send_json(400, {"error": "session 不合法"})
-            return
-        try:
-            stopped = self._run_async(self.channel.stop_generation(session), 10.0)
-        except TimeoutError:
-            self._send_json(504, {"error": "停止生成超时，请稍后重试"})
-            return
-        self._send_json(200, {"ok": True, "stopped": stopped})
-
-    def _handle_quit(self) -> None:
-        """界面退出：只接受显式确认，没有 CLI 停机回调时如实拒绝。"""
-        payload = self._read_json()
-        if payload is None:
-            return
-        if payload.get("confirm") is not True:
-            self._send_json(400, {"error": "退出需要显式确认"})
-            return
-        if not self.channel.request_quit():
-            self._send_json(
-                501, {"error": "当前启动方式不支持从界面退出，请回到终端按 Ctrl+C"}
-            )
-            return
-        self._send_json(200, {"ok": True, "message": "服务正在退出"})
-
-    def _handle_approval(self) -> None:
-        payload = self._read_json()
-        if payload is None:
-            return
-        approval_id = payload.get("approval_id")
-        approved = payload.get("approved")
-        if (
-            not isinstance(approval_id, str)
-            or not _SESSION_RE.match(approval_id)
-            or not isinstance(approved, bool)
-        ):
-            self._send_json(400, {"error": "approval_id 或 approved 不合法"})
-            return
-        try:
-            resolved = self.channel.resolve_approval(approval_id, approved)
-        except TimeoutError:
-            self._send_json(504, {"error": "确认结果提交超时"})
-            return
-        self._send_json(200, {"ok": resolved})
-
-    def _handle_session_delete(self) -> None:
-        payload = self._read_json()
-        if payload is None:
-            return
-        session = payload.get("session")
-        if not isinstance(session, str) or not _SESSION_RE.match(session):
-            self._send_json(400, {"error": "session 不合法"})
-            return
-        try:
-            result = self._run_async(self.channel.delete_session(session), 20.0)
-        except TimeoutError:
-            self._send_json(504, {"error": "删除会话超时"})
-            return
-        self._send_json(200, result)
-
-    def _handle_knowledge_import(self) -> None:
-        payload = self._read_json(limit=_MAX_UPLOAD_BYTES)
-        if payload is None:
-            return
-        name = payload.get("name")
-        content = payload.get("content")
-        if (
-            not isinstance(name, str)
-            or not name.strip()
-            or len(name) > 200
-            or os.path.basename(name) != name
-            or "\x00" in name
-            or name in (".", "..")
-        ):
-            self._send_json(400, {"error": "文档名必须是 1-200 字符的纯文件名"})
-            return
-        if not isinstance(content, str) or not content.strip():
-            self._send_json(400, {"error": "文档内容不能为空"})
-            return
-        if len(content) > _MAX_UPLOAD_CHARS:
-            self._send_json(
-                413,
-                {"error": f"文档过长：上限 {_MAX_UPLOAD_CHARS} 字符"},
-            )
-            return
-        if "\x00" in content[:4096]:
-            self._send_json(400, {"error": "文档看起来是二进制内容"})
-            return
-        try:
-            result = self.channel.run_knowledge_action(
-                "import", {"name": name.strip(), "content": content}
-            )
-        except ValueError as exc:
-            self._send_json(400, {"error": str(exc)})
-            return
-        except RuntimeError as exc:
-            self._send_json(503, {"error": str(exc)})
-            return
-        except TimeoutError:
-            self._send_json(504, {"error": "文档摄入超时，请稍后重试"})
-            return
-        self._send_json(200, result)
-
-    def _handle_knowledge_delete(self) -> None:
-        payload = self._read_json()
-        if payload is None:
-            return
-        source = payload.get("source")
-        if not isinstance(source, str) or not source.strip() or len(source) > 200:
-            self._send_json(400, {"error": "source 必须是 1-200 个字符"})
-            return
-        try:
-            result = self.channel.run_knowledge_action(
-                "delete", {"source": source.strip()}
-            )
-        except RuntimeError as exc:
-            self._send_json(503, {"error": str(exc)})
-            return
-        except TimeoutError:
-            self._send_json(504, {"error": "删除文档超时"})
-            return
-        self._send_json(200, result)
-
-    def _handle_knowledge_reindex(self) -> None:
-        payload = self._read_json(allow_empty=True)
-        if payload is None:
-            return
-        try:
-            result = self.channel.run_knowledge_action("reindex", {})
-        except RuntimeError as exc:
-            self._send_json(503, {"error": str(exc)})
-            return
-        except TimeoutError:
-            self._send_json(504, {"error": "重建索引超时"})
-            return
-        self._send_json(200, result)
-
-    def _run_async(self, coro, timeout: float):
-        loop = self.channel._loop
-        if loop is None or loop.is_closed():
-            raise RuntimeError("服务尚未启动")
-        return asyncio.run_coroutine_threadsafe(coro, loop).result(timeout=timeout)
-
-    def _handle_config_post(self) -> None:
-        """校验并热应用运行时配置；密钥不在本接口的允许字段内。"""
-        payload = self._read_json()
-        if payload is None:
-            return
-        try:
-            result = self.channel.run_config_action(payload)
-        except ConfigError as exc:
-            self._send_json(400, {"error": str(exc)})
-            return
-        except ValueError as exc:
-            self._send_json(400, {"error": str(exc)})
-            return
-        except RuntimeError as exc:
-            self._send_json(503, {"error": str(exc)})
-            return
-        except TimeoutError:
-            self._send_json(504, {"error": "应用配置超时，请稍后重试"})
-            return
-        except Exception:  # noqa: BLE001 - 单个请求失败不能拖垮服务
-            logger.exception("应用运行时配置失败")
-            self._send_json(500, {"error": "服务器内部错误"})
-            return
-        self._send_json(200, result)
-
-    def _handle_setup_post(self, kind: str) -> None:
-        """保存设置 / 测试连接；令牌校验先于读取请求体。"""
-        readiness = self.channel._readiness()
-        if kind == "save" and readiness.get("ready"):
-            self._send_json(409, {"error": "配置已完成，设置接口已关闭"})
-            return
-        expected = self.channel.setup_token
-        if not expected:
-            self._send_json(
-                503, {"error": "设置接口未启用，请重启后使用终端打印的设置链接"}
-            )
-            return
-        provided = self.headers.get("X-Setup-Token") or ""
-        if not secrets.compare_digest(provided, expected):
-            self._send_json(
-                403, {"error": "设置令牌无效或已失效，请使用启动时打印的设置链接"}
-            )
-            return
-
-        payload = self._read_json()
-        if payload is None:
-            return
-        model = payload.get("model")
-        api_base = payload.get("api_base")
-        api_key = payload.get("api_key")
-        if not isinstance(model, str) or not model.strip() or len(model) > 200:
-            self._send_json(400, {"error": "模型名必须是 1-200 个字符"})
-            return
-        if (
-            not isinstance(api_base, str)
-            or not api_base.strip()
-            or len(api_base) > 2048
-        ):
-            self._send_json(400, {"error": "端点地址必须是 1-2048 个字符的 http(s) 地址"})
-            return
-        if api_key is not None and (not isinstance(api_key, str) or len(api_key) > 8192):
-            self._send_json(400, {"error": "API 密钥格式不合法"})
-            return
-
-        request = {
-            "model": model.strip(),
-            "api_base": api_base.strip(),
-            "api_key": api_key,
-        }
-        try:
-            result = self.channel.run_setup_action(kind, request)
-        except ConfigError as exc:
-            self._send_json(400, {"error": str(exc)})
-            return
-        except credentials.CredentialsError as exc:
-            self._send_json(400, {"error": str(exc)})
-            return
-        except TimeoutError:
-            self._send_json(504, {"error": "操作超时，请重试"})
-            return
-        except RuntimeError as exc:
-            self._send_json(503, {"error": str(exc)})
-            return
-        except Exception:  # noqa: BLE001
-            logger.exception("设置请求失败")
-            self._send_json(500, {"error": "服务器内部错误"})
-            return
-        if kind == "save" and result.get("ok"):
-            self.channel.invalidate_setup_token()
-        self._send_json(200, result)
-
-    # ------------------------------------------------------------------
-    # 请求校验
-    # ------------------------------------------------------------------
-    def _guard(self) -> bool:
-        """只接受本机来源；Host / Origin 可防 DNS rebinding 与跨站请求。"""
-        remote = self.client_address[0]
-        if remote not in _LOOPBACK_HOSTS:
-            self._send_json(403, {"error": "只允许本机访问"})
-            return False
-        host = self._header_host()
-        if host and host not in _LOOPBACK_HOSTS:
-            self._send_json(403, {"error": "Host 不在允许范围内"})
-            return False
-        origin = self.headers.get("Origin")
-        if origin:
-            parsed = urlparse(origin)
-            if parsed.scheme != "http" or parsed.hostname not in _LOOPBACK_HOSTS:
-                self._send_json(403, {"error": "Origin 不在允许范围内"})
-                return False
-        return True
-
-    def _header_host(self) -> str:
-        raw = self.headers.get("Host") or ""
-        parsed = urlparse(f"//{raw}")
-        return (parsed.hostname or "").lower()
-
-    def _session_param(self, parsed) -> str | None:
-        values = parse_qs(parsed.query).get("session") or []
-        session = values[0] if values else ""
-        if not _SESSION_RE.match(session):
-            self._send_json(
-                400, {"error": "session 必须是 1-64 位字母、数字、下划线或连字符"}
-            )
-            return None
-        return session
-
-    def _discard_body(self, length: int) -> bool:
-        """读取并丢弃 length 字节；超过可安全丢弃上限时返回 False。"""
-        if length > _MAX_DRAIN_BYTES:
-            return False
-        remaining = max(length, 0)
-        while remaining > 0:
-            chunk = self.rfile.read(min(remaining, 65536))
-            if not chunk:
-                return False
-            remaining -= len(chunk)
-        return True
-
-    def _drain_body(self) -> None:
-        """丢弃未被解析的请求体；幂等，响应前后都可安全调用。"""
-        if getattr(self, "_body_consumed", False):
-            return
-        self._body_consumed = True
-        raw_length = self.headers.get("Content-Length")
-        try:
-            remaining = int(raw_length or 0)
-        except ValueError:
-            return
-        if not self._discard_body(remaining):
-            # 超大请求体读不完，残余字节无法同步，直接断开连接。
-            self.close_connection = True
-
-    def _read_json(
-        self, *, limit: int = _MAX_BODY_BYTES, allow_empty: bool = False
-    ) -> dict | None:
-        raw_length = self.headers.get("Content-Length")
-        try:
-            length = int(raw_length or 0)
-        except ValueError:
-            self._send_json(400, {"error": "Content-Length 不合法"})
-            return None
-        if length <= 0:
-            if allow_empty:
-                self._body_consumed = True
-                return {}
-            self._send_json(400, {"error": "请求体为空"})
-            return None
-        if length > limit:
-            # 先尽量把请求体读掉再回 413，否则 Windows 会在关闭时发 RST，
-            # 客户端还没读到响应就报连接中断。
-            self._body_consumed = True
-            if not self._discard_body(length):
-                self.close_connection = True
-            self._send_json(413, {"error": "请求体过大"})
-            return None
-        self._body_consumed = True
-        body = self.rfile.read(length)
-        try:
-            payload = json.loads(body.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            self._send_json(400, {"error": "请求体必须是 UTF-8 JSON"})
-            return None
-        if not isinstance(payload, dict):
-            self._send_json(400, {"error": "请求体必须是 JSON 对象"})
-            return None
-        return payload
-
-    # ------------------------------------------------------------------
-    # 响应
-    # ------------------------------------------------------------------
-    def _send_index(self) -> None:
-        body = self.channel.index_bytes
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header(
-            "Content-Security-Policy",
-            "default-src 'self'; style-src 'self' 'unsafe-inline'; "
-            "script-src 'self' 'unsafe-inline'; img-src 'self' data:; "
-            "connect-src 'self'; base-uri 'none'; form-action 'none'; "
-            "frame-ancestors 'none'",
-        )
-        self.end_headers()
-        self.wfile.write(body)
-
-    def _send_setup_page(self) -> None:
-        body = self.channel.setup_bytes
-        if not body:
-            self._send_json(503, {"error": "设置页未加载"})
-            return
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header(
-            "Content-Security-Policy",
-            "default-src 'self'; style-src 'self' 'unsafe-inline'; "
-            "script-src 'self' 'unsafe-inline'; img-src 'self' data:; "
-            "connect-src 'self'; base-uri 'none'; form-action 'none'; "
-            "frame-ancestors 'none'",
-        )
-        self.end_headers()
-        self.wfile.write(body)
-
-    def _send_redirect(self, location: str) -> None:
-        self.send_response(302)
-        self.send_header("Location", location)
-        self.send_header("Content-Length", "0")
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-
-    def _send_ready(self) -> None:
-        data = self.channel._readiness()
-        ok = bool(data.get("ready"))
-        self._send_json(200 if ok else 503, {"ok": ok, **data})
-
-    def _send_setup_state(self) -> None:
-        data = self.channel._readiness()
-        payload = dict(data)
-        payload.update(
-            {
-                "setup_required": not bool(data.get("ready")),
-                "setup_token_required": bool(self.channel.setup_token),
-                "providers": _PROVIDER_TEMPLATES,
-                "keyring_available": credentials.keyring_available(),
-            }
-        )
-        self._send_json(200, payload)
-
-    def _send_json(self, status: int, payload: dict) -> None:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.end_headers()
-        if status != 204:
-            self.wfile.write(body)
-
-    def _send_status(self, status: int) -> None:
-        self.send_response(status)
-        self.send_header("Content-Length", "0")
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-
-    def _send_sessions(self) -> None:
-        try:
-            items = self.channel.list_sessions()
-        except TimeoutError:
-            self._send_json(503, {"error": "读取会话列表超时，请稍后重试"})
-            return
-        self._send_json(200, {"sessions": items})
-
-    def _send_history(self, parsed) -> None:
-        session = self._session_param(parsed)
-        if session is None:
-            return
-        try:
-            messages = self.channel.history(session)
-        except TimeoutError:
-            self._send_json(503, {"error": "读取会话历史超时，请稍后重试"})
-            return
-        self._send_json(200, {"session": session, "messages": messages})
-
-    def _send_memory(self, parsed) -> None:
-        session = self._session_param(parsed)
-        if session is None:
-            return
-        entries = self.channel.memory_entries(session)
-        self._send_json(
-            200,
-            {
-                "session": session,
-                "enabled": entries is not None,
-                "entries": entries or [],
-            },
-        )
-
-    def _send_todos(self, parsed) -> None:
-        session = self._session_param(parsed)
-        if session is None:
-            return
-        items = self.channel.todo_items(session)
-        self._send_json(
-            200,
-            {
-                "session": session,
-                "enabled": items is not None,
-                "items": items or [],
-            },
-        )
-
-    # ------------------------------------------------------------------
-    # SSE
-    # ------------------------------------------------------------------
-    def _stream(self, parsed) -> None:
-        session = self._session_param(parsed)
-        if session is None:
-            return
-        stream = self.channel.subscribe(session)
-        if stream is None:
-            self._send_json(429, {"error": "同时打开的前端窗口过多"})
-            return
-
-        # 没有 Content-Length，用 Connection: close 界定响应体，浏览器按到达即读。
-        self.close_connection = True
-        try:
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-            self.send_header("Cache-Control", "no-cache, no-transform")
-            self.send_header("Connection", "close")
-            self.send_header("X-Accel-Buffering", "no")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.end_headers()
-            self.wfile.write(b"retry: 2000\n\n")
-            self._write_event({"type": "ready", "session": session})
-            while not self.channel.stopping:
-                try:
-                    event = stream.get(timeout=_SSE_PING_SECONDS)
-                except queue.Empty:
-                    self.wfile.write(b": ping\n\n")
-                    continue
-                if event is None:
-                    break
-                self._write_event(event)
-        except (BrokenPipeError, ConnectionResetError, OSError):
-            pass
-        finally:
-            self.channel.unsubscribe(session, stream)
-
-    def _write_event(self, event: dict) -> None:
-        payload = json.dumps(event, ensure_ascii=False)
-        self.wfile.write(f"data: {payload}\n\n".encode("utf-8"))

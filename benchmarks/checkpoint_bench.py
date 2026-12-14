@@ -149,7 +149,7 @@ def measure_overhead(base: Path) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    args = parser.parse_args(argv)
+    parser.parse_args(argv)
     common.prepare_dirs()
     root = common.WORK_DIR / "checkpoint"
     if root.exists():

@@ -48,3 +48,23 @@ class Channel(ABC):
         Web/CLI 等交互渠道应覆盖本方法。
         """
         return False
+
+    async def request_interaction(
+        self,
+        *,
+        session_key: str,
+        sender: str,
+        request,
+    ):
+        """结构化人工决策（敏感数据 / 方案澄清）。
+
+        默认拒绝：没有交互能力的渠道不能让模型自行决定高风险操作。
+        Web/CLI 等渠道应覆盖本方法。
+        """
+        from ..agent.interaction import InteractionResult
+
+        return InteractionResult(
+            getattr(request, "request_id", ""),
+            "denied",
+            text="当前渠道不支持人工确认，已按拒绝处理。",
+        )

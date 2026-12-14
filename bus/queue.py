@@ -13,7 +13,7 @@ nanobot 的 MessageBus 还有本地订阅者、事件通道（publish_event）�
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass
@@ -23,7 +23,12 @@ class InboundMessage:
     channel: str  # 渠道名，如 "cli" / "echo"
     sender: str  # 渠道内的发送者标识
     text: str  # 消息文本
+    # 本地图片路径（来自 Web 上传）；仅 vision 开启时会被模型看到。
+    images: list[str] = field(default_factory=list)
+    # WebUI 模式（创造/均衡/专家）折算出的采样温度；None 表示用 provider 默认。
+    temperature: float | None = None
     session_key_override: str | None = None  # 渠道显式指定会话键（CLI 的 -s）
+    request_id: str = ""  # HTTP/渠道请求 id，用于跨层日志关联
 
     @property
     def session_key(self) -> str:

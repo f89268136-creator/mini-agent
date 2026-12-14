@@ -1,4 +1,4 @@
-"""长期记忆：按会话/用户隔离的 JSONL 存储、作用域与提示词注入。"""
+"""长期记忆：默认写入用户级 SQLite 状态库；JSONL 仅作旧配置兼容后端。"""
 
 from .factory import build_memory_backend
 from .hybrid import HybridMemoryBackend

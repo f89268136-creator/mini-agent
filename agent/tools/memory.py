@@ -137,6 +137,7 @@ def _scoped_keys(value: str) -> list[tuple[str, str]]:
 @register_tool(
     available=_memory_available,
     parameters=_SAVE_PARAMETERS,
+    side_effect_kind="memory",
 )
 def memory_save(text: str, scope: str = "session") -> str:
     """把值得长期记住的事实、偏好或约定写入长期记忆。
@@ -245,6 +246,7 @@ def memory_list(limit: int = 20, scope: str = "session") -> str:
 @register_tool(
     available=_memory_available,
     parameters=_FORGET_PARAMETERS,
+    side_effect_kind="memory",
 )
 def memory_forget(entry_id: str, scope: str = "session") -> str:
     """按 id 删除一条长期记忆；id 来自 memory_list / memory_search。"""

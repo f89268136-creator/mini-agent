@@ -1,4 +1,8 @@
-"""长期记忆存储：每个作用域一份 JSONL，跨进程重启保留。
+"""长期记忆（JSONL 兼容后端）：每个作用域一份文件，跨进程重启保留。
+
+本地后端使用 :class:`mini_agent.state.memory_store.SQLiteMemoryStore`（当前默认后端为 Mem0）；
+只有 ``session_backend=jsonl`` 或独立 SDK 用法才落到这里。条目结构、
+检索打分与渲染函数仍被 SQLite 后端复用。
 
 - 会话记忆按 session_key 隔离；
 - 用户级跨会话记忆由 :class:`~.hybrid.HybridMemoryBackend` 路由到 Mem0，
@@ -57,7 +61,8 @@ class MemoryEntry:
 
 def _prepare_directory(path: str) -> None:
     existed = os.path.isdir(path)
-    os.makedirs(path, exist_ok=True, mode=0o700)
+    # Windows 上 mode 会变成 DACL；统一先建目录，再用 chmod 收权限。
+    os.makedirs(path, exist_ok=True)
     if os.name != "nt" and not existed:
         try:
             os.chmod(path, 0o700)

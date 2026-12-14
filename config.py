@@ -53,12 +53,16 @@ _STR_FIELDS = {
     "api_base",
     "system_prompt",
     "sessions_dir",
+    "session_backend",
+    "state_db",
+    "user_id",
     "memory_dir",
     "memory_backend",
     "memory_user_id",
     "mem0_dir",
     "todos_dir",
     "log_level",
+    "log_format",
     "workspace",
     "knowledge_dir",
     "embedding_backend",
@@ -68,9 +72,12 @@ _STR_FIELDS = {
     "feishu_app_secret",
     "feishu_domain",
     "feishu_group_policy",
+    "web_host",
 }
 _OPTIONAL_STR_FIELDS = {
     "api_key",
+    "api_bearer_token",
+    "web_auth_token",
     "embedding_model",
     "mem0_embedding_model",
     "langfuse_base_url",
@@ -86,7 +93,6 @@ _INT_FIELDS = {
     "knowledge_top_k",
     "knowledge_candidate_pool",
     "knowledge_rrf_k",
-    "knowledge_rerank_top_n",
     "max_input_chars",
     "max_active_sessions",
     "max_concurrent_turns",
@@ -94,6 +100,10 @@ _INT_FIELDS = {
     "memory_max_entries",
     "memory_inject_chars",
     "checkpoint_max_file_mb",
+    "run_retention_days",
+    "rate_limit_per_minute",
+    "rate_limit_burst",
+    "daily_token_budget",
     "prompt_max_chars",
     "prompt_max_tokens",
     "context_keep_turns",
@@ -109,6 +119,7 @@ _INT_FIELDS = {
 _FLOAT_FIELDS = {
     "retry_base_delay",
     "timeout",
+    "temperature",
     "turn_timeout",
     "tool_timeout",
     "session_idle_timeout",
@@ -129,6 +140,7 @@ _BOOL_FIELDS = {
     "memory_enabled",
     "memory_cross_session",
     "checkpoint_enabled",
+    "resume_enabled",
     "intent_enabled",
     "intent_llm_enabled",
     "feishu_stream",
@@ -139,6 +151,9 @@ _BOOL_FIELDS = {
     "langfuse_enabled",
     "langfuse_redact",
     "knowledge_dedupe_documents",
+    "vision_enabled",
+    "computer_use_enabled",
+    "web_allow_remote",
 }
 
 _TRUE_VALUES = {"1", "true", "yes", "on"}
@@ -159,6 +174,7 @@ class MiniConfig:
 
     model: str = "gpt-4o-mini"
     api_key: str | None = None
+    api_bearer_token: str | None = None
     api_base: str = "https://api.openai.com/v1"
     allow_no_api_key: bool = False
     system_prompt: str = DEFAULT_SYSTEM_PROMPT
@@ -170,12 +186,30 @@ class MiniConfig:
     max_concurrent_turns: int = 8
     max_queue_size: int = 256
     sessions_dir: str = ".mini_agent_sessions"
+    # 会话与回合状态后端：sqlite=用户级单库（推荐），jsonl=旧版逐文件。
+    session_backend: str = "sqlite"
+    # 空表示与 sessions_dir 同级派生：<sessions_dir>.db。
+    state_db: str = ""
+    # 状态库的用户维度；单用户本机保持 local。
+    user_id: str = "local"
     memory_enabled: bool = True
-    memory_backend: str = "local"
+    # 默认 Mem0（LLM 抽取 + 本地 Qdrant）；离线/测试场景可显式改 local 或 hybrid。
+    memory_backend: str = "mem0"
     memory_dir: str = ".mini_agent_memory"
     mem0_dir: str = ".mini_agent_mem0"
     mem0_embedding_model: str | None = None
     mem0_embedding_dims: int = 1536
+    # Mem0 事实抽取的领域类别；空列表表示沿用 Mem0 默认类别。
+    mem0_custom_categories: list[str] = field(
+        default_factory=lambda: [
+            "学习目标与计划",
+            "知识主题与理解程度",
+            "学习偏好与表达方式",
+            "项目与技术背景",
+            "工具与工作流约定",
+            "约束、截止日期与重要事实",
+        ]
+    )
     memory_max_entries: int = 200
     memory_inject_chars: int = 4_000
     # 跨会话记忆：默认开启；单用户本机使用 memory_user_id=local。
@@ -186,6 +220,13 @@ class MiniConfig:
     checkpoint_enabled: bool = True
     checkpoint_dir: str = ".mini_agent_checkpoints"
     checkpoint_max_file_mb: int = 50
+    # 进程重启后自动续跑上次中断的回合（需要 session_backend=sqlite）。
+    resume_enabled: bool = True
+    # 回合账本与 checkpoint 的保留天数；0 表示不自动清理。
+    rate_limit_per_minute: int = 0
+    rate_limit_burst: int = 0
+    daily_token_budget: int = 0
+    run_retention_days: int = 30
     # 意图识别：规则优先；embedding/LLM 作为可选兜底。
     intent_enabled: bool = False
     intent_mode: str = "hybrid"  # rules / embedding / llm / hybrid
@@ -222,14 +263,21 @@ class MiniConfig:
     feishu_max_chunks: int = 5
     echo_port: int = 8766
     # Web 前端只监听 127.0.0.1；对外暴露请在前置反向代理上做认证与 TLS。
+    web_host: str = "127.0.0.1"
     web_port: int = 8767
+    web_allow_remote: bool = False
+    web_auth_token: str | None = None
+    web_public_hosts: list[str] = field(default_factory=list)
     retry_max_attempts: int = 3
     retry_base_delay: float = 0.5
     timeout: float = 60.0
+    temperature: float | None = None
     # 整轮 ReAct（含工具调用）与单个同步工具的执行上限；0 表示不限。
     turn_timeout: float = 300.0
     tool_timeout: float = 120.0
     log_level: str = "INFO"
+    # text=人读；json=单行结构化，便于日志系统按 turn_id 过滤。
+    log_format: str = "text"
     langfuse_enabled: bool = False
     langfuse_base_url: str | None = None
     langfuse_sample_rate: float = 1.0
@@ -252,13 +300,26 @@ class MiniConfig:
     knowledge_lexical_weight: float = 0.35
     knowledge_heading_weight: float = 0.10
     knowledge_exact_weight: float = 0.10
-    knowledge_fusion: str = "weighted"
+    # 默认 RRF 四路融合；weighted 保留为可选。
+    knowledge_fusion: str = "rrf"
     knowledge_candidate_pool: int = 100
     knowledge_rrf_k: int = 60
-    knowledge_rerank_top_n: int = 0
     knowledge_dedupe_documents: bool = True
+    vision_enabled: bool = False
+    computer_use_enabled: bool = False
+    # MCP server 配置：{name: {command, args, env, timeout, enabled}}
+    mcp_servers: dict[str, dict] = field(default_factory=dict)
     # 只看不存：记录密钥来自环境变量 / 钥匙串 / 凭据文件，不回显密钥本身。
     credential_source: str = field(default="", init=False, repr=False, compare=False)
+
+    @property
+    def state_db_path(self) -> str:
+        """SQLite 状态库路径；未显式配置时与 sessions_dir 同级。"""
+        if self.state_db:
+            return os.path.expanduser(self.state_db)
+        directory = os.path.dirname(self.sessions_dir)
+        name = os.path.basename(self.sessions_dir.rstrip("/\\")) or "mini_agent"
+        return os.path.join(directory or ".", f"{name}.db")
 
     def __post_init__(self) -> None:
         self.validate()
@@ -283,6 +344,8 @@ class MiniConfig:
                 raise ConfigError(f"{name} 必须是整数，当前为 {value!r}")
         for name in _FLOAT_FIELDS:
             value = getattr(self, name)
+            if name == "temperature" and value is None:
+                continue
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 raise ConfigError(f"{name} 必须是数字，当前为 {value!r}")
         for name in _BOOL_FIELDS:
@@ -301,6 +364,9 @@ class MiniConfig:
         self.model = _clean(self.model)
         self.api_base = _clean(self.api_base).rstrip("/")
         self.sessions_dir = self.sessions_dir.strip()
+        self.session_backend = self.session_backend.strip().lower()
+        self.state_db = self.state_db.strip()
+        self.user_id = _clean(self.user_id)
         self.memory_dir = self.memory_dir.strip()
         self.memory_backend = self.memory_backend.strip().lower()
         self.memory_user_id = _clean(self.memory_user_id)
@@ -312,12 +378,23 @@ class MiniConfig:
         self.tool_approval = self.tool_approval.strip().lower()
         self.workspace = self.workspace.strip()
         self.log_level = self.log_level.strip().upper()
+        self.log_format = self.log_format.strip().lower()
         if self.api_key is not None:
             self.api_key = self.api_key.strip() or None
+        if self.api_bearer_token is not None:
+            self.api_bearer_token = self.api_bearer_token.strip() or None
         if self.embedding_model is not None:
             self.embedding_model = self.embedding_model.strip() or None
         if self.mem0_embedding_model is not None:
             self.mem0_embedding_model = self.mem0_embedding_model.strip() or None
+        if isinstance(self.mem0_custom_categories, list):
+            self.mem0_custom_categories = list(
+                dict.fromkeys(
+                    item.strip()
+                    for item in self.mem0_custom_categories
+                    if isinstance(item, str) and item.strip()
+                )
+            )
         if self.langfuse_base_url is not None:
             self.langfuse_base_url = self.langfuse_base_url.strip().rstrip("/") or None
         self.channels = list(dict.fromkeys(item.strip() for item in self.channels if item.strip()))
@@ -355,6 +432,14 @@ class MiniConfig:
             )
         if not self.sessions_dir:
             raise ConfigError("sessions_dir 不能为空")
+        if self.session_backend not in ("sqlite", "jsonl"):
+            raise ConfigError(
+                f"session_backend 必须是 sqlite 或 jsonl，当前为 {self.session_backend!r}"
+            )
+        if not self.user_id:
+            raise ConfigError("user_id 不能为空")
+        if len(self.user_id) > 128:
+            raise ConfigError("user_id 不能超过 128 个字符")
         if not self.memory_dir:
             raise ConfigError("memory_dir 不能为空")
         if self.memory_backend not in ("local", "mem0", "hybrid"):
@@ -392,6 +477,15 @@ class MiniConfig:
             raise ConfigError("approval_timeout 必须在 1..600 秒之间")
         if not 1 <= self.mem0_embedding_dims <= 65536:
             raise ConfigError("mem0_embedding_dims 必须在 1..65536 之间")
+        if not isinstance(self.mem0_custom_categories, list) or any(
+            not isinstance(item, str) for item in self.mem0_custom_categories
+        ):
+            raise ConfigError("mem0_custom_categories 必须是字符串数组")
+        if len(self.mem0_custom_categories) > 12:
+            raise ConfigError("mem0_custom_categories 最多 12 个类别")
+        for category in self.mem0_custom_categories:
+            if not category.strip() or len(category) > 40:
+                raise ConfigError("每个记忆类别必须是 1-40 个字符")
         if not self.system_prompt:
             raise ConfigError("system_prompt 不能为空")
         if not self.workspace:
@@ -400,6 +494,10 @@ class MiniConfig:
             raise ConfigError(
                 f"log_level 必须是 {', '.join(sorted(VALID_LOG_LEVELS))} 之一，"
                 f"当前为 {self.log_level!r}"
+            )
+        if self.log_format not in ("text", "json"):
+            raise ConfigError(
+                f"log_format 必须是 text 或 json，当前为 {self.log_format!r}"
             )
         if not 1 <= self.max_iterations <= 100:
             raise ConfigError("max_iterations 必须在 1..100 之间")
@@ -423,6 +521,8 @@ class MiniConfig:
             raise ConfigError("memory_user_id 不能超过 128 个字符")
         if not 1 <= self.checkpoint_max_file_mb <= 4096:
             raise ConfigError("checkpoint_max_file_mb 必须在 1..4096 之间")
+        if not 0 <= self.run_retention_days <= 3650:
+            raise ConfigError("run_retention_days 必须在 0..3650 之间（0 表示不清理）")
         if self.intent_mode not in ("rules", "embedding", "llm", "hybrid"):
             raise ConfigError(
                 "intent_mode 必须是 rules / embedding / llm / hybrid"
@@ -456,6 +556,22 @@ class MiniConfig:
             raise ConfigError("echo_port 必须在 1..65535 之间")
         if not 1 <= self.web_port <= 65535:
             raise ConfigError("web_port 必须在 1..65535 之间")
+        if not self.web_host:
+            raise ConfigError("web_host 不能为空")
+        if "/" in self.web_host or ":" in self.web_host:
+            raise ConfigError("web_host 只能是主机名或 IP，不能带协议与端口")
+        loopback_hosts = {"127.0.0.1", "::1", "localhost"}
+        if self.web_host not in loopback_hosts and not self.web_allow_remote:
+            raise ConfigError(
+                "web_host 不是回环地址时必须同时设置 web_allow_remote=true"
+            )
+        if not isinstance(self.web_public_hosts, list) or any(
+            not isinstance(item, str) for item in self.web_public_hosts
+        ):
+            raise ConfigError("web_public_hosts 必须是字符串数组")
+        for host in self.web_public_hosts:
+            if "/" in host or ":" in host or " " in host:
+                raise ConfigError(f"web_public_hosts 中的主机名不合法: {host!r}")
         if (
             "echo" in self.channels
             and "web" in self.channels
@@ -468,6 +584,13 @@ class MiniConfig:
             raise ConfigError("retry_base_delay 必须在 0..60 秒之间")
         if not math.isfinite(self.timeout) or not 0.1 <= self.timeout <= 600:
             raise ConfigError("timeout 必须在 0.1..600 秒之间")
+        if self.temperature is not None and (
+            not math.isfinite(self.temperature)
+            or not 0 <= self.temperature <= 2
+        ):
+            raise ConfigError(
+                "temperature 必须在 0..2 之间（null 表示用端点默认值）"
+            )
         if not math.isfinite(self.turn_timeout) or not 0 <= self.turn_timeout <= 86_400:
             raise ConfigError("turn_timeout 必须在 0..86400 秒之间（0 表示不限）")
         if not math.isfinite(self.tool_timeout) or not 0 <= self.tool_timeout <= 3_600:
@@ -504,8 +627,6 @@ class MiniConfig:
             > 1.0001
         ):
             raise ConfigError("knowledge 三个词法/精确通道权重之和不能超过 1")
-        if not 0 <= self.knowledge_rerank_top_n <= 100:
-            raise ConfigError("knowledge_rerank_top_n 必须在 0..100 之间")
         if self.knowledge_fusion not in ("weighted", "rrf"):
             raise ConfigError("knowledge_fusion 必须是 weighted 或 rrf")
         if not 1 <= self.knowledge_candidate_pool <= 2000:
@@ -514,6 +635,12 @@ class MiniConfig:
             raise ConfigError("knowledge_rrf_k 必须在 1..1000 之间")
         if not math.isfinite(self.langfuse_sample_rate) or not 0 <= self.langfuse_sample_rate <= 1:
             raise ConfigError("langfuse_sample_rate 必须在 0..1 之间")
+        if self.rate_limit_per_minute < 0:
+            raise ConfigError("rate_limit_per_minute 必须 >= 0（0 表示不限）")
+        if self.rate_limit_burst < 0:
+            raise ConfigError("rate_limit_burst 必须 >= 0（0 表示不限）")
+        if self.daily_token_budget < 0:
+            raise ConfigError("daily_token_budget 必须 >= 0（0 表示不限）")
         if self.langfuse_base_url is not None:
             parsed_trace = urlparse(self.langfuse_base_url)
             if (
@@ -802,7 +929,10 @@ def write_config(config: MiniConfig, path: str | None = None) -> str:
     target = path or os.environ.get("MINI_CONFIG") or _default_write_path()
     data = config_diff(config)
     parent = os.path.dirname(os.path.abspath(target)) or "."
-    os.makedirs(parent, exist_ok=True, mode=0o700)
+    existed = os.path.isdir(parent)
+    os.makedirs(parent, exist_ok=True)
+    if not existed and os.name != "nt":
+        os.chmod(parent, 0o700)
     fd, temp_path = tempfile.mkstemp(prefix=".config-", dir=parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -831,7 +961,8 @@ def _load_json_file(path: str) -> dict[str, Any]:
     if not os.path.exists(path):
         raise ConfigError(f"配置文件不存在: {path}")
     try:
-        with open(path, encoding="utf-8") as handle:
+        # Windows 记事本/部分编辑器会写 UTF-8 BOM；配置不该因此不可用。
+        with open(path, encoding="utf-8-sig") as handle:
             data = json.load(handle)
     except OSError as exc:
         raise ConfigError(f"无法读取配置文件 {path}: {exc}") from exc
@@ -848,8 +979,14 @@ def _apply_env(cfg: MiniConfig) -> None:
     str_vars = {
         "MODEL": "model",
         "OPENAI_API_KEY": "api_key",
+        "MINI_API_BEARER_TOKEN": "api_bearer_token",
         "OPENAI_BASE_URL": "api_base",
+        "MINI_WEB_HOST": "web_host",
+        "MINI_WEB_AUTH_TOKEN": "web_auth_token",
         "MINI_SESSIONS_DIR": "sessions_dir",
+    "MINI_SESSION_BACKEND": "session_backend",
+        "MINI_STATE_DB": "state_db",
+        "MINI_USER_ID": "user_id",
         "MINI_MEMORY_DIR": "memory_dir",
         "MINI_MEMORY_BACKEND": "memory_backend",
         "MINI_MEMORY_USER_ID": "memory_user_id",
@@ -860,6 +997,7 @@ def _apply_env(cfg: MiniConfig) -> None:
         "MINI_TODOS_DIR": "todos_dir",
         "MINI_KNOWLEDGE_DIR": "knowledge_dir",
         "MINI_LOG_LEVEL": "log_level",
+        "MINI_LOG_FORMAT": "log_format",
         "MINI_WORKSPACE": "workspace",
         "MINI_TOOL_APPROVAL": "tool_approval",
         "FEISHU_APP_ID": "feishu_app_id",
@@ -896,6 +1034,20 @@ def _apply_env(cfg: MiniConfig) -> None:
     if raw_channels is not None:
         cfg.channels = [item.strip() for item in raw_channels.split(",") if item.strip()]
 
+    raw_web_hosts = os.environ.get("MINI_WEB_PUBLIC_HOSTS")
+    if raw_web_hosts is not None:
+        cfg.web_public_hosts = [
+            item.strip() for item in raw_web_hosts.split(",") if item.strip()
+        ]
+
+    raw_memory_categories = os.environ.get("MINI_MEM0_CUSTOM_CATEGORIES")
+    if raw_memory_categories is not None:
+        cfg.mem0_custom_categories = [
+            item.strip()
+            for item in raw_memory_categories.split(",")
+            if item.strip()
+        ]
+
     raw_feishu_chats = os.environ.get("MINI_FEISHU_ALLOWED_CHATS")
     if raw_feishu_chats is not None:
         cfg.feishu_allowed_chats = [
@@ -909,6 +1061,13 @@ def _apply_env(cfg: MiniConfig) -> None:
         "MINI_MEMORY_ENABLED": "memory_enabled",
         "MINI_MEMORY_CROSS_SESSION": "memory_cross_session",
         "MINI_CHECKPOINT_ENABLED": "checkpoint_enabled",
+        "MINI_RESUME_ENABLED": "resume_enabled",
+        "MINI_VISION_ENABLED": "vision_enabled",
+        "MINI_WEB_ALLOW_REMOTE": "web_allow_remote",
+        "MINI_COMPUTER_USE_ENABLED": "computer_use_enabled",
+        "MINI_RATE_LIMIT_PER_MINUTE": "rate_limit_per_minute",
+        "MINI_RATE_LIMIT_BURST": "rate_limit_burst",
+        "MINI_DAILY_TOKEN_BUDGET": "daily_token_budget",
         "MINI_INTENT_ENABLED": "intent_enabled",
         "MINI_INTENT_LLM_ENABLED": "intent_llm_enabled",
         "MINI_TODOS_ENABLED": "todos_enabled",
@@ -938,6 +1097,7 @@ def _apply_env(cfg: MiniConfig) -> None:
         "MINI_MAX_QUEUE_SIZE": "max_queue_size",
         "MINI_MEMORY_MAX_ENTRIES": "memory_max_entries",
         "MINI_CHECKPOINT_MAX_FILE_MB": "checkpoint_max_file_mb",
+        "MINI_RUN_RETENTION_DAYS": "run_retention_days",
         "MINI_INTENT_CONFIDENCE_THRESHOLD": "intent_confidence_threshold",
         "MINI_MEM0_EMBEDDING_DIMS": "mem0_embedding_dims",
         "MINI_MEMORY_INJECT_CHARS": "memory_inject_chars",
@@ -958,6 +1118,7 @@ def _apply_env(cfg: MiniConfig) -> None:
     float_vars = {
         "MINI_RETRY_BASE_DELAY": "retry_base_delay",
         "MINI_TIMEOUT": "timeout",
+        "MINI_TEMPERATURE": "temperature",
         "MINI_TURN_TIMEOUT": "turn_timeout",
         "MINI_TOOL_TIMEOUT": "tool_timeout",
         "MINI_SESSION_IDLE_TIMEOUT": "session_idle_timeout",

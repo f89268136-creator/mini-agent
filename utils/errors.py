@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import socket
+from dataclasses import dataclass
 
 from openai import (
     APIConnectionError,
@@ -22,6 +23,86 @@ from openai import (
 )
 
 _MAX_DETAIL_CHARS = 240
+
+_STATUS_CODES = {
+    400: "invalid_request_error",
+    401: "unauthorized",
+    403: "forbidden",
+    404: "not_found",
+    405: "method_not_allowed",
+    409: "conflict",
+    413: "payload_too_large",
+    422: "validation_error",
+    429: "rate_limited",
+    500: "internal_error",
+    501: "not_implemented",
+    503: "service_unavailable",
+    504: "timeout",
+}
+
+
+@dataclass(frozen=True)
+class ErrorSpec:
+    """稳定的错误码 + HTTP 状态 + 是否可重试。"""
+
+    code: str
+    status: int
+    retryable: bool
+    message: str
+
+
+class AppError(Exception):
+    """业务异常：调用方可按 code/status 转换成统一响应。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "internal_error",
+        status: int = 500,
+        retryable: bool | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.status = status
+        self.retryable = (status in {429, 503, 504}) if retryable is None else retryable
+
+
+def error_code_for_status(status: int) -> str:
+    return _STATUS_CODES.get(int(status), "internal_error")
+
+
+def retryable_status(status: int) -> bool:
+    return int(status) in {429, 503, 504}
+
+
+def classify_exception(exc: BaseException) -> ErrorSpec:
+    """把底层异常映射为稳定的错误码；消息仍使用 format_exception。"""
+    message = format_exception(exc)
+    if isinstance(exc, (asyncio.TimeoutError, APITimeoutError, TimeoutError)):
+        return ErrorSpec("timeout", 504, True, message)
+    if isinstance(exc, RateLimitError):
+        return ErrorSpec("rate_limited", 429, True, message)
+    if isinstance(exc, AuthenticationError):
+        return ErrorSpec("unauthorized", 401, False, message)
+    if isinstance(exc, PermissionDeniedError):
+        return ErrorSpec("forbidden", 403, False, message)
+    if isinstance(exc, NotFoundError):
+        return ErrorSpec("not_found", 404, False, message)
+    if isinstance(exc, BadRequestError):
+        return ErrorSpec("invalid_request_error", 400, False, message)
+    if isinstance(exc, APIConnectionError):
+        return ErrorSpec("service_unavailable", 503, True, message)
+    if isinstance(exc, APIStatusError):
+        status = int(getattr(exc, "status_code", 500) or 500)
+        return ErrorSpec(error_code_for_status(status), status, retryable_status(status), message)
+    if isinstance(exc, PermissionError):
+        return ErrorSpec("forbidden", 403, False, message)
+    if isinstance(exc, ValueError):
+        return ErrorSpec("invalid_request_error", 400, False, message)
+    if isinstance(exc, (ConnectionError, OSError, socket.gaierror)):
+        return ErrorSpec("service_unavailable", 503, True, message)
+    return ErrorSpec("internal_error", 500, False, message)
 
 
 def _short(exc: BaseException) -> str:

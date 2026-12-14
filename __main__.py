@@ -178,6 +178,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="校验配置与渠道，打印生效配置和启用工具后退出",
     )
     parser.add_argument(
+        "--backup",
+        metavar="PATH",
+        help="把用户级状态库一致性备份到 PATH 后退出",
+    )
+    parser.add_argument(
+        "--prune-runs",
+        type=int,
+        metavar="DAYS",
+        help="删除超过 DAYS 天的已结束回合与 checkpoint 后退出（需要 sqlite 后端）",
+    )
+    parser.add_argument(
         "--version", action="version", version=f"WorkLoom {__version__}"
     )
     return parser
@@ -210,6 +221,10 @@ def _resolve_command(args) -> str | None:
         return "login"
     if command == "feishu-login":
         return "feishu-login"
+    if args.backup:
+        return "backup"
+    if args.prune_runs is not None:
+        return "prune"
     if args.check:
         return "check"
     if args.message is not None:
@@ -283,8 +298,18 @@ def main(argv: list[str] | None = None) -> int:
         print("提示: 运行 workloom doctor 查看完整诊断。", file=sys.stderr)
         return 2
 
-    setup_logging(config.log_level)
+    setup_logging(
+        config.log_level, json_output=config.log_format == "json"
+    )
 
+    if command in ("backup", "prune"):
+        if report.needs_repair:
+            print(
+                "配置错误: 配置文件无法解析，拒绝在默认路径上执行状态库维护",
+                file=sys.stderr,
+            )
+            return 2
+        return _run_state_maintenance(config, command, args)
     if command == "doctor":
         return _run_doctor(config, report)
     if command == "login":
@@ -315,6 +340,7 @@ def main(argv: list[str] | None = None) -> int:
         report,
         check_port=True,
         auto_port=args.web_port is None and not service_mode(),
+        host=config.web_host,
     )
     if preflight.status == BLOCKED:
         _release_instance(instance_lock)
@@ -528,6 +554,41 @@ def _print_first_run_guide(stream=None) -> None:
     )
 
 
+def _run_state_maintenance(config: MiniConfig, command: str, args) -> int:
+    """状态库备份/清理；不启动渠道，也不访问网络。"""
+    if config.session_backend != "sqlite":
+        print(
+            "配置错误: 状态库维护需要 session_backend=sqlite",
+            file=sys.stderr,
+        )
+        return 2
+    from .state.db import StateDB
+    from .state.retention import prune_checkpoint_runs
+    from .state.runs import RunJournal
+
+    db = StateDB(config.state_db_path)
+    try:
+        if command == "backup":
+            if not args.backup:
+                print("配置错误: --backup 需要目标路径", file=sys.stderr)
+                return 2
+            target = db.backup(args.backup)
+            print(f"状态库已备份: {target}")
+            return 0
+
+        days = int(args.prune_runs)
+        if days <= 0:
+            print("没有删除：--prune-runs 的天数必须大于 0")
+            return 0
+        removed = RunJournal(db, config.user_id).prune(days)
+        checkpoints = prune_checkpoint_runs(config.checkpoint_dir, days)
+        db.vacuum()
+        print(f"已清理回合 {removed} 条、checkpoint {checkpoints} 个")
+        return 0
+    finally:
+        db.close()
+
+
 def _run_doctor(config: MiniConfig, config_report=None) -> int:
     """不建客户端、不发网络请求，逐项检查能否正常启动。"""
     issues = 0
@@ -604,6 +665,17 @@ def _run_doctor(config: MiniConfig, config_report=None) -> int:
 
     ok, detail = _check_writable_dir(config.sessions_dir)
     report("正常" if ok else "错误", "会话目录", detail)
+
+    if config.session_backend == "sqlite":
+        parent = os.path.dirname(os.path.abspath(config.state_db_path)) or "."
+        ok, detail = _check_writable_dir(parent)
+        report(
+            "正常" if ok else "错误",
+            "状态库",
+            f"{detail}（{config.state_db_path}；回合可断点恢复）",
+        )
+    else:
+        report("警告", "会话后端", "jsonl（不支持断点恢复，建议改 sqlite）")
 
     if config.memory_enabled:
         if config.memory_backend == "mem0":
@@ -1082,6 +1154,10 @@ async def _run_interactive(config, session_key: str) -> None:
     print(f"  工具:     {', '.join(tool_names)}")
     print(f"  shell:    {'启用' if policy['allow_shell'] else '禁用'}")
     print(f"  会话目录: {config.sessions_dir}")
+    if config.session_backend == "sqlite":
+        print(f"  状态库:   {config.state_db_path}（断点恢复已启用）")
+    else:
+        print("  状态库:   jsonl（不支持断点恢复）")
     if config.memory_enabled:
         memory_text = (
             f"启用（Mem0 -> {config.mem0_dir}）"

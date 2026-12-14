@@ -2,6 +2,12 @@
 
 单用户、本地优先的知识与任务工作台：导入文档构建个人知识库，基于 RAG 提供带来源引用的精准问答，并通过 ReAct 工具调用与 TodoList 任务清单完成多步骤任务。知识、执行与运行状态都留在本地，安全、可恢复、可持续积累。
 
+## Web 端演示
+
+![WorkLoom Web Demo](docs/web-demo.gif)
+
+> 实际 Web 界面：新建会话 → 流式生成 → 最终回答；右侧可切换长期记忆、任务清单、后台任务与文档。
+
 - 单进程、可自托管：`pip install ./mini_agent` 后 `workloom` 即可用
 - 严格配置：每个字段做类型与范围校验，坏配置在启动阶段就说清楚
 - 密钥不落盘：优先写入系统钥匙串，配置文件只存与默认值的差异
@@ -112,6 +118,10 @@ Web 界面包含：对话流式渲染、会话切换/删除、记忆与任务清
 - **优雅停机**：SIGINT/SIGTERM 后限时排空，超时强制退出
 - **追踪**：可选 Langfuse，默认关闭；开启后默认脱敏，不把对话正文与工具参数原样上报
 - **错误翻译**：鉴权、超时、限流、模型不存在等异常转成"原因 + 下一步动作"，而不是甩堆栈
+- **用户级状态库**：`session_backend=sqlite`（默认）把会话、消息、回合账本、长期记忆、任务清单写入同一个数据库；首次切换时自动导入旧的 `*.jsonl` / `*.json`，旧文件保留可回滚
+- **断点恢复**：回合开始时先落 `run`（running），模型/工具每推进一步保存消息快照；进程被 kill 后下次启动自动续跑。中断在工具执行中的调用会标记"结果未知、未重复执行"，不静默重放副作用
+- **实时观测**：每回合生成 `turn_id`，日志按 `turn_id` 串联；`GET /api/status` 返回 `live`（当前回合、阶段、工具、耗时）与 `stats`（队列、并发、累计 token/工具数），`GET /api/metrics` 供监控采集，`GET /api/runs?session=` 查历史回合
+- **保留与备份**：`run_retention_days`（默认 30 天）启动时清理过期回合与 checkpoint；`workloom --backup PATH` 一致性备份状态库，`workloom --prune-runs DAYS` 手工清理
 
 ### 7. 评测
 
@@ -161,6 +171,10 @@ JSONL 增量追加（只写水位线之后的新消息），写完 `flush + fsyn
 **`memory/` 长期记忆**
 `memory_backend=local` 时会话记忆按 `session_key` 分文件存 JSONL，关键词打分后按 `memory_inject_chars` 预算注入。`memory_backend=hybrid`（推荐配合跨会话）时会话仍走本地 JSONL，`user:<id>` 走 Mem0（本地 Qdrant + OpenAI 兼容抽取/嵌入），Mem0 不可用时自动回退本地。`auto.py` 用保守正则兜住"身份陈述/明确要求记住"两类事实。
 
+Mem0 的事实抽取默认偏向美食、旅行、日常爱好；本项目通过 `mem0_custom_categories` 注入领域类别（默认：学习目标与计划、知识主题与理解程度、学习偏好与表达方式、项目与技术背景、工具与工作流约定、约束/截止日期/重要事实），写进 Mem0 的 `custom_instructions`，要求记忆文本以【类别】开头，并明确禁用通用生活类别。可在配置文件或 `MINI_MEM0_CUSTOM_CATEGORIES`（逗号分隔）里改。
+
+WebUI 的「长期记忆」面板支持逐条删除（当前会话 / 用户级分别标注）和“清理重复记忆”；底层接口为 `POST /api/memory/delete`、`/api/memory/clear`、`/api/memory/cleanup`。
+
 **`agent/intent.py` 意图识别**
 规则优先（技能名、文件操作、记忆陈述、代码排错），规则不确定时可用示例句向量匹配，仍不确定且显式开启 `intent_llm_enabled` 时才调用 LLM 输出 JSON。结果只作为 `extra_system` 提示或技能路由，低置信回退普通 chat，不替代工具审批。
 
@@ -176,16 +190,23 @@ JSONL 增量追加（只写水位线之后的新消息），写完 `flush + fsyn
 **`agent/subagent.py` 子代理**
 每个子代理 = 全新消息历史 + 同一 provider + 过滤后的工具集。`asyncio.Semaphore` 限制并发，后台任务总量另设上限，单任务超时即取消。
 
-**`channels/web.py` Web 渠道**
-标准库 `ThreadingHTTPServer` + SSE，不引入额外 Web 框架。只监听回环地址并校验 Host/Origin；无内建登录，对外必须由反向代理补认证与 TLS；页面内容全部转义后渲染；请求体大小、会话 ID、并发流数量均设上限。
+**`channels/web.py` + `channels/web_app.py` Web 渠道**
+FastAPI 路由 + uvicorn 监听（原 `ThreadingHTTPServer` 实现已移除），SSE 用 `StreamingResponse`。只监听回环地址并由中间件校验 Host/Origin；无内建登录，对外必须由反向代理补认证与 TLS；页面内容全部转义后渲染；请求体大小、会话 ID、并发流数量均设上限。阻塞的渠道方法统一下沉到线程池，避免占住 uvicorn 事件循环。
+
+**WebUI（`channels/webui/index.html`）**
+双栏卡片布局：左侧是项目标识、工作区与会话分组，右侧是对话与输入区。默认浅色主题，可在「设置 → 界面主题」切到深色并记住选择。工作区保存在服务端（SQLite `workspaces` / `session_workspaces`，JSONL 后端写 `workspaces.json`），可跨浏览器同步；会话按工作区分组/拖拽移动，分栏刻意做轻，选中高亮保留，去掉了会话前的圆点。删除非空工作区会级联删除其中会话，需名称二次确认。输入框左侧有生成模式选择：创造（温度 1.1）/ 均衡（0.7）/ 专家（0.2），随请求以 `mode` 发送，由后端折算为 `temperature`。模型思考期间显示旋转圆环与浅色推理/工具轨迹，首段正式回答到达时思考态消失，工具轨迹收进回答下方默认折叠的「执行记录」；助手消息不再显示头像。右上角不再放操作按钮：设置收为左下角齿轮；设置里包含模型连接（端点 + 密钥，密钥进钥匙串/凭据文件）以及流式、记忆/任务开关与工具权限，内部参数不再暴露。后端 `temperature` 配置为 null 时使用端点默认值。
 
 | 接口 | 作用 |
 |---|---|
 | `GET /` `GET /setup` | 聊天页 / 首启设置页 |
-| `GET /api/status` `/api/config` `/api/history` `/api/memory` `/api/todos` `/api/sessions` `/api/knowledge` | 状态与数据查询 |
+| `GET /api/status` `/config` `/history` `/memory` `/todos` `/tasks` `/sessions` `/runs` `/metrics` `/knowledge` | 状态与数据查询 |
+| `GET /api/session/export` `GET /api/uploads/{id}` | 会话导出 / 上传图片读取 |
 | `GET /api/stream` | SSE 事件流（增量、工具、审批、结束） |
-| `POST /api/message` `/api/stop` `/api/approval` | 发消息、中断、审批应答 |
-| `POST /api/setup` `/api/setup/test` | 保存配置、测试连通性 |
+| `GET /v1/models` `POST /v1/chat/completions` | OpenAI 兼容 API（支持流式） |
+| `POST /api/message` `/stop` `/approval` `/interaction` | 发消息、中断、审批/交互应答 |
+| `POST /api/tasks/cancel` `/api/session/delete` `/api/session/import` | 取消后台任务、删除/导入会话 |
+| `POST /api/setup` `/api/setup/test` `/api/config` | 首启保存、连通性测试、运行时配置 |
+| `POST /api/upload` | 多模态图片上传（base64） |
 | `POST /api/knowledge/import` `/delete` `/reindex` | 知识库维护 |
 | `GET /healthz` `/readyz` | 存活/就绪探针（部署用） |
 
@@ -224,7 +245,7 @@ mini_agent/
 
 ### 环境要求
 
-Python 3.11+，Windows / macOS / Linux。默认依赖只有 `openai` 与 `keyring`。
+Python 3.11+，Windows / macOS / Linux。默认依赖为 `openai`、`keyring`，以及 Web 渠道的 `fastapi` / `uvicorn` / `python-multipart`。
 
 ### 安装
 
@@ -240,6 +261,17 @@ python -m pip install "./mini_agent[langfuse]"   # Langfuse 追踪
 python -m pip install "./mini_agent[mem0]"       # Mem0 记忆后端
 python -m pip install "./mini_agent[feishu]"     # 飞书渠道（lark-oapi）
 ```
+
+### Docker
+
+仓库根目录提供 `Dockerfile`、`docker-compose.yml` 与 `DOCKER.md`：
+
+```bash
+cp .env.example .env    # 设置 MINI_WEB_AUTH_TOKEN，可选填模型配置
+docker compose up -d --build
+```
+
+容器内默认 `MINI_CHANNELS=web`、`MINI_WEB_HOST=0.0.0.0`、令牌鉴权开启；`/data` 是持久卷（配置、会话、知识库、checkpoint）。详见 [DOCKER.md](../DOCKER.md)。
 
 ### 三种启动方式
 
@@ -327,6 +359,7 @@ workloom
 | `MINI_LOG_LEVEL` | 日志级别 |
 | `MINI_SESSIONS_DIR` / `MINI_MEMORY_DIR` / `MINI_TODOS_DIR` / `MINI_KNOWLEDGE_DIR` | 各类数据目录 |
 | `MINI_MEMORY_BACKEND` | `local` / `mem0` / `hybrid`（hybrid=会话本地、用户级 Mem0） |
+| `MINI_MEM0_CUSTOM_CATEGORIES` | 逗号分隔的 Mem0 领域类别；留空用默认学习/项目类别 |
 | `MINI_MEMORY_CROSS_SESSION` / `MINI_MEMORY_USER_ID` | 跨会话记忆开关 / 用户标识（默认 `local`） |
 | `FEISHU_APP_ID` / `FEISHU_APP_SECRET` | 飞书应用 ID / 可选 Secret；推荐用 `workloom feishu-login` 扫码，Secret 自动进钥匙串（环境变量优先级最低） |
 | `MINI_FEISHU_DOMAIN` / `MINI_FEISHU_GROUP_POLICY` | `feishu`/`lark`；群聊策略 `mention`/`open`/`off` |
@@ -370,8 +403,12 @@ workloom
 | `web_port` / `echo_port` | 8767 / 8766 | 端口 |
 | `retry_max_attempts` / `retry_base_delay` | 3 / 0.5 | 重试策略 |
 | `memory_max_entries` / `memory_inject_chars` | 200 / 4000 | 记忆容量与注入预算 |
-| `memory_backend` | `local` | `local` 会话本地；`mem0` 全部走 Mem0；`hybrid` 会话本地 + 用户级 Mem0（需安装 `[mem0]`） |
+| `memory_backend` | `local` | `local` 本地记忆（状态库 `memory_entries`）；`mem0` 全部走 Mem0；`hybrid` 会话记忆进状态库 + 用户级 Mem0（需安装 `[mem0]`） |
 | `checkpoint_enabled` / `checkpoint_dir` / `checkpoint_max_file_mb` | true / `.mini_agent_checkpoints` / 50 | 回合级文件 checkpoint：write_file/edit_file 修改前备份，回合失败时恢复；超过大小上限的文件跳过备份 |
+| `session_backend` / `state_db` / `user_id` | `sqlite` / 空（同级 `<sessions_dir>.db`）/ `local` | 本地状态后端（会话、消息、回合、记忆、任务清单）；`state_db` 留空时自动派生；`user_id` 是状态库的用户维度 |
+| `resume_enabled` | true | 启动后自动续跑上次进程留下的 running 回合（仅 sqlite 后端） |
+| `run_retention_days` | 30 | 回合账本与 checkpoint 的保留天数；0 表示不自动清理 |
+| `log_format` | `text` | `json` 输出单行结构化日志，按 turn_id 过滤 |
 | `intent_enabled` / `intent_mode` / `intent_confidence_threshold` | false / `hybrid` / 0.8 | 意图识别开关、模式（rules/embedding/llm/hybrid）和置信度阈值 |
 | `intent_examples_path` / `intent_llm_enabled` | `.mini_agent_intents.json` / false | 意图示例文件；是否启用 LLM 兜底分类（默认关闭以避免每轮额外调用） |
 | `memory_cross_session` / `memory_user_id` | true / `local` | 跨会话记忆默认开启；`memory_user_id` 是用户标识（多用户部署必须由认证注入唯一值） |
@@ -386,13 +423,17 @@ workloom
 
 | 内容 | 默认位置 |
 |---|---|
-| 会话历史 | `.mini_agent_sessions/` |
-| 长期记忆（会话） | `.mini_agent_memory/`（`<hash>.jsonl`） |
+| 会话 / 消息 / 回合账本 / 长期记忆 / 任务清单（sqlite） | `.mini_agent_sessions.db`（`state_db`） |
+| 会话历史（旧 jsonl 后端） | `.mini_agent_sessions/`（首次切 sqlite 时自动导入） |
+| 长期记忆 / 任务清单（旧文件） | `.mini_agent_memory/`、`.mini_agent_todos/`（首次切 sqlite 时自动导入） |
 | 长期记忆（用户级 Mem0） | `.mini_agent_mem0/`（本地 Qdrant + history.db） |
-| 任务清单 | `.mini_agent_todos/` |
 | 知识库索引 | `.mini_agent_knowledge/`（`index.sqlite3`；旧 `index.jsonl` 自动迁移） |
 | 用户级配置 / 技能 / 单实例记录 | `~/.mini_agent/` |
 | 密钥 | 系统钥匙串（Windows 凭据管理器 / macOS Keychain / Secret Service） |
+
+> 迁移只读旧文件、不删除：`.jsonl` / `.json` 是回滚用的冷备份，活跃数据看 `.db` 的
+> `sessions`、`messages`、`memory_entries`、`todos` 表。确认新库无误后，可手工归档或删除旧目录；
+> 删掉也不会影响已迁移的数据。`memory_backend=mem0` 的用户级语义记忆仍由 Mem0 负责。
 
 ### 内置斜杠命令
 
@@ -433,3 +474,29 @@ Web 渠道只监听 `127.0.0.1` 且没有内建登录，本机使用是安全的
 **中文路径下测试报错**：部分 shell 相关用例在非 ASCII 路径下会因系统编码差异失败，属于环境问题，把项目放到英文路径即可。
 
 **改了代码没生效**：用 `pip install -e ./mini_agent` 安装，或确认运行的是同一个解释器环境。
+
+---
+
+## 新增能力（2026-12 批次）
+
+- **断点恢复彻底化**：checkpoint manifest 跨进程回读；工具账本幂等重放（已执行过的调用
+  直接回灌结果，绝不重复副作用）；挂起审批的回合会回滚文件并暂停自动续跑；工具带
+  `side_effect_kind`（file/shell/network/knowledge/input）分级。
+- **限流与预算**：`rate_limit_per_minute` / `rate_limit_burst` 按发送者限流；
+  `daily_token_budget` 按自然日累计 token，落 SQLite，跨重启保留。0 表示关闭。
+- **后台任务管理**：Web 面板“后台任务”页签可列出/取消子代理任务；API 为
+  `GET /api/tasks` 与 `POST /api/tasks/cancel`。
+- **OpenAI 兼容 API**：`GET /v1/models`、`POST /v1/chat/completions`（支持 SSE 流式），
+  与 WebUI 复用同一 AgentLoop 与限流预算；可选 `api_bearer_token` 校验。
+- **会话导出/导入**：`GET /api/session/export` 下载 bundle（正文/摘要/记忆/清单），
+  `POST /api/session/import` 导入；WebUI 会话行有下载按钮，侧栏有“导入会话”。
+- **多模态图片**：`POST /api/upload` 上传图片（base64，≤8 MB），消息带 `images`；
+  WebUI 输入框支持粘贴图片；需 `vision_enabled=true`，否则图片被忽略并提示。
+- **RAG 清洗**：编码探测（chardet/GB18030/Big5）、HTML 去标签与脚本、NFKC 归一化、
+  库内片段去重、纯符号/过短片段过滤。
+- **MCP 桥接**：`mcp_servers` 配置 stdio server，工具以 `server__tool` 注册、默认需要
+  审批；MCP SDK 不可用时只告警，不影响主程序启动。
+- **Computer Use**：截图 + 点击/输入/按键/滚动/拖拽，逐次审批、每回合 30 次动作预算；
+  截图会作为带图用户消息交给视觉模型。需 `vision_enabled=true` 与
+  `computer_use_enabled=true`，动作依赖 `pyautogui`（未装时返回可读错误）。
+

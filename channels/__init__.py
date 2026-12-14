@@ -47,6 +47,10 @@ def build_channels(
     *,
     echo_port: int = 8766,
     web_port: int = 8767,
+    web_host: str = "127.0.0.1",
+    web_allow_remote: bool = False,
+    web_auth_token: str = "",
+    web_public_hosts: list[str] | None = None,
     feishu_app_id: str = "",
     feishu_app_secret: str = "",
     feishu_domain: str = "feishu",
@@ -68,7 +72,14 @@ def build_channels(
         if name == "cli":
             channels[name] = CliChannel(bus)
         elif name == "web":
-            channels[name] = WebChannel(bus, port=web_port)
+            channels[name] = WebChannel(
+                bus,
+                port=web_port,
+                host=web_host,
+                allow_remote=web_allow_remote,
+                auth_token=web_auth_token,
+                public_hosts=web_public_hosts,
+            )
         elif name == "feishu":
             channels[name] = FeishuChannel(
                 bus,

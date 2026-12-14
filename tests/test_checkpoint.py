@@ -31,6 +31,58 @@ class TurnCheckpointTests(unittest.TestCase):
     def tearDown(self) -> None:
         configure_policy(workspace=self._old_workspace)
 
+    def test_latest_pending_approval(self) -> None:
+        store = CheckpointStore(self.checkpoints)
+        checkpoint = store.create("sdk:a")
+        checkpoint.set_pending_action(
+            {
+                "tool_call": {
+                    "name": "write_file",
+                    "arguments": {"path": "a.txt"},
+                    "side_effect_kind": "file",
+                },
+                "approval": "pending",
+            }
+        )
+        found = store.latest_pending_approval("sdk:a")
+        self.assertIsNotNone(found)
+        self.assertEqual(found.pending_action["tool_call"]["name"], "write_file")
+
+        checkpoint.clear_pending_action()
+        self.assertIsNone(store.latest_pending_approval("sdk:a"))
+
+    def test_manifest_restored_after_reload(self) -> None:
+        """跨进程恢复：load 之后 rollback 必须基于 manifest 真正恢复文件。"""
+        target = self.workspace / "a.txt"
+        target.write_text("old", encoding="utf-8")
+        store = CheckpointStore(self.checkpoints)
+        checkpoint = store.create("sdk:a")
+        checkpoint.capture(target)
+        target.write_text("new", encoding="utf-8")
+        run_id = checkpoint.record.run_id
+
+        # 模拟进程重启：从磁盘重新加载，而不是复用内存中的 checkpoint。
+        reloaded = store.load(run_id)
+        self.assertIsNotNone(reloaded)
+        self.assertEqual(reloaded.workspace.file_count, 1)
+
+        restored = reloaded.rollback_workspace()
+        self.assertEqual(restored, 1)
+        self.assertEqual(target.read_text(encoding="utf-8"), "old")
+
+    def test_manifest_restores_new_file_removal(self) -> None:
+        """新建文件的恢复条目也要跨进程保留：rollback 应删除它。"""
+        target = self.workspace / "created.txt"
+        store = CheckpointStore(self.checkpoints)
+        checkpoint = store.create("sdk:a")
+        checkpoint.capture(target)
+        target.write_text("created", encoding="utf-8")
+
+        reloaded = store.load(checkpoint.record.run_id)
+        self.assertIsNotNone(reloaded)
+        self.assertEqual(reloaded.rollback_workspace(), 1)
+        self.assertFalse(target.exists())
+
     def test_existing_file_is_restored(self) -> None:
         target = self.workspace / "a.txt"
         target.write_text("old", encoding="utf-8")

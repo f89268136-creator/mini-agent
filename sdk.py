@@ -24,6 +24,7 @@ from .agent.context import ContextBuilder
 from .agent.intent import build_intent_router
 from .agent.skills import SkillRegistry, configure_skill_registry
 from .agent.loop import AgentLoop
+from .mcp import MCPManager
 from .agent.runner import AgentRunner
 from .agent.subagent import SubagentManager
 from .agent.token_budget import estimate_tool_schemas_tokens
@@ -34,7 +35,8 @@ from .agent.tools import (
     configure_tool_timeout,
     describe_policy,
 )
-from .agent.tools.knowledge import CrossEncoderReranker, get_knowledge_base
+from .agent.tools.computer_use import configure_computer_use
+from .agent.tools.knowledge import get_knowledge_base
 from . import __version__
 from .bus import MessageBus
 from .channels import Channel, WebChannel, build_channels, validate_channels
@@ -51,8 +53,11 @@ from .memory import build_memory_backend, configure_memory_store
 from .providers import build_embedder, build_provider
 from .providers.base import DeltaCallback
 from .runtime.preflight import PreflightResult, run_preflight
-from .session import SessionManager
-from .session.todo import TodoStore, configure_todo_store
+from .session import SessionManager, SQLiteSessionManager
+from .session.todo import SQLiteTodoStore, TodoStore, configure_todo_store
+from .state.db import StateDB
+from .state.retention import prune_checkpoint_runs
+from .state.runs import RunJournal
 from .utils import credentials
 from .utils.tracing import configure_tracing, redact_trace_payload, shutdown_tracing
 
@@ -87,7 +92,6 @@ _PROCESS_GLOBAL_FIELDS = (
     "knowledge_exact_weight",
     "knowledge_candidate_pool",
     "knowledge_rrf_k",
-    "knowledge_rerank_top_n",
     "knowledge_dedupe_documents",
     "multi_agent_enabled",
     "max_concurrent_subagents",
@@ -135,10 +139,13 @@ _RUNTIME_CONFIG_FIELDS = frozenset(
         "retry_max_attempts",
         "retry_base_delay",
         "timeout",
+        "rate_limit_per_minute",
+        "rate_limit_burst",
+        "daily_token_budget",
     }
 )
 _PROVIDER_CONFIG_FIELDS = frozenset(
-    {"model", "retry_max_attempts", "retry_base_delay", "timeout"}
+    {"model", "retry_max_attempts", "retry_base_delay", "timeout", "temperature"}
 )
 _CONTEXT_CONFIG_FIELDS = frozenset(
     {
@@ -174,6 +181,10 @@ _READONLY_CONFIG_FIELDS = (
     "feishu_allowed_chats",
     "echo_port",
     "web_port",
+    "web_host",
+    "web_allow_remote",
+    "web_auth_token",
+    "web_public_hosts",
     "max_queue_size",
     "log_level",
     "sessions_dir",
@@ -288,21 +299,47 @@ class MiniBot:
             tool_approval=self.config.tool_approval,
         )
         configure_tool_timeout(self.config.tool_timeout)
+        configure_computer_use(
+            self.config.computer_use_enabled and self.config.vision_enabled
+        )
         self._configure_knowledge(self.config)
+        self.mcp = MCPManager(self.config.mcp_servers)
 
         self.bus = MessageBus(max_queue_size=self.config.max_queue_size)
-        self.sessions = SessionManager(
-            self.config.sessions_dir,
-            self.config.system_prompt,
-            self.config.history_limit,
-        )
-        self.memory = build_memory_backend(self.config)
+        self.state_db: StateDB | None = None
+        self.run_journal: RunJournal | None = None
+        if self.config.session_backend == "sqlite":
+            self.state_db = StateDB(self.config.state_db_path)
+            self.run_journal = RunJournal(self.state_db, self.config.user_id)
+            self.sessions = SQLiteSessionManager(
+                self.config.sessions_dir,
+                self.config.system_prompt,
+                self.config.history_limit,
+                db=self.state_db,
+                user_id=self.config.user_id,
+            )
+        else:
+            self.sessions = SessionManager(
+                self.config.sessions_dir,
+                self.config.system_prompt,
+                self.config.history_limit,
+            )
+        self.memory = build_memory_backend(self.config, db=self.state_db)
         configure_memory_store(self.memory)
-        self.todo = TodoStore(
-            self.config.todos_dir,
-            max_items=self.config.todo_max_items,
-            enabled=self.config.todos_enabled,
-        )
+        if self.state_db is not None:
+            self.todo = SQLiteTodoStore(
+                self.state_db,
+                user_id=self.config.user_id,
+                max_items=self.config.todo_max_items,
+                enabled=self.config.todos_enabled,
+                directory=self.config.todos_dir,
+            )
+        else:
+            self.todo = TodoStore(
+                self.config.todos_dir,
+                max_items=self.config.todo_max_items,
+                enabled=self.config.todos_enabled,
+            )
         configure_todo_store(self.todo)
         self.skills = SkillRegistry(
             self._skill_roots(self.config),
@@ -326,6 +363,10 @@ class MiniBot:
             self.bus,
             echo_port=self.config.echo_port,
             web_port=self.config.web_port,
+            web_host=self.config.web_host,
+            web_allow_remote=self.config.web_allow_remote,
+            web_auth_token=self.config.web_auth_token or "",
+            web_public_hosts=self.config.web_public_hosts,
             feishu_app_id=self.config.feishu_app_id,
             feishu_app_secret=self.config.feishu_app_secret,
             feishu_domain=self.config.feishu_domain,
@@ -349,6 +390,7 @@ class MiniBot:
             context=self.context,
             subagents=self.subagents,
             stream=self.config.stream,
+            vision_enabled=self.config.vision_enabled,
             prompt_max_tokens=self.config.prompt_max_tokens,
             context_compact_ratio=self.config.context_compact_ratio,
             context_keep_turns=self.config.context_keep_turns,
@@ -360,6 +402,11 @@ class MiniBot:
             checkpoint_dir=self.config.checkpoint_dir,
             checkpoint_max_file_mb=self.config.checkpoint_max_file_mb,
             intent_router=self.intent,
+            run_journal=self.run_journal,
+            resume_enabled=self.config.resume_enabled,
+            rate_limit_per_minute=self.config.rate_limit_per_minute,
+            rate_limit_burst=self.config.rate_limit_burst,
+            daily_token_budget=self.config.daily_token_budget,
         )
         web_channel = self.channels.get("web")
         if isinstance(web_channel, WebChannel):
@@ -373,6 +420,7 @@ class MiniBot:
                 loop=self.loop,
                 model=self.config.model,
                 stream=self.config.stream,
+                vision_enabled=self.config.vision_enabled,
                 max_input_chars=self.config.max_input_chars,
                 version=__version__,
                 approval_timeout=self.config.approval_timeout,
@@ -383,6 +431,7 @@ class MiniBot:
                 on_test=self._on_setup_test,
                 config_snapshot=self.runtime_config_snapshot,
                 on_config=self.apply_runtime_settings,
+                api_bearer_token=self.config.api_bearer_token or "",
             )
 
     def _build_context(self, config: MiniConfig) -> ContextBuilder:
@@ -451,12 +500,6 @@ class MiniBot:
             fusion=config.knowledge_fusion,
             candidate_pool=config.knowledge_candidate_pool,
             rrf_k=config.knowledge_rrf_k,
-            reranker=(
-                CrossEncoderReranker()
-                if config.knowledge_rerank_top_n > 0
-                else None
-            ),
-            rerank_top_n=config.knowledge_rerank_top_n,
             dedupe_documents=config.knowledge_dedupe_documents,
         )
 
@@ -537,7 +580,6 @@ class MiniBot:
             knowledge.fusion = candidate.knowledge_fusion
             knowledge.candidate_pool = candidate.knowledge_candidate_pool
             knowledge.rrf_k = candidate.knowledge_rrf_k
-            knowledge.rerank_top_n = candidate.knowledge_rerank_top_n
             knowledge.dedupe_documents = candidate.knowledge_dedupe_documents
             knowledge.default_top_k = candidate.knowledge_top_k
         configure_policy(
@@ -558,6 +600,11 @@ class MiniBot:
             max_active_sessions=candidate.max_active_sessions,
             max_concurrent_turns=candidate.max_concurrent_turns,
             stream=candidate.stream,
+        )
+        self.loop.configure_rate_limit(
+            per_minute=candidate.rate_limit_per_minute,
+            burst=candidate.rate_limit_burst,
+            daily_token_budget=candidate.daily_token_budget,
         )
         if new_runner is not None:
             self.runner = new_runner
@@ -867,7 +914,42 @@ class MiniBot:
         if self._started:
             return
 
+        if self.state_db is not None:
+            logger.info(
+                "会话后端: sqlite (%s)，断点恢复=%s",
+                self.config.state_db_path,
+                self.config.resume_enabled,
+            )
+        else:
+            logger.info(
+                "会话后端: jsonl (%s)，不支持断点恢复",
+                self.config.sessions_dir,
+            )
         await self.loop.start()
+        try:
+            registered = await self.mcp.start()
+            if registered:
+                logger.info("已注册 %d 个 MCP 工具", registered)
+        except Exception:
+            logger.exception("MCP 启动失败（不影响主进程）")
+        if self.config.run_retention_days > 0:
+            try:
+                removed = await asyncio.to_thread(
+                    prune_checkpoint_runs,
+                    self.config.checkpoint_dir,
+                    self.config.run_retention_days,
+                )
+                if removed:
+                    logger.info("已清理 %d 个过期 checkpoint", removed)
+                if self.run_journal is not None:
+                    pruned = await asyncio.to_thread(
+                        self.run_journal.prune,
+                        self.config.run_retention_days,
+                    )
+                    if pruned:
+                        logger.info("已清理 %d 条过期回合记录", pruned)
+            except Exception:
+                logger.exception("清理过期运行状态失败（不影响启动）")
         started: list[tuple[str, Channel]] = []
         try:
             for name, channel in self.channels.items():
@@ -916,9 +998,18 @@ class MiniBot:
             await self._embedder.aclose()
         except Exception:
             logger.exception("关闭嵌入客户端失败")
+        if self.state_db is not None:
+            try:
+                await asyncio.to_thread(self.state_db.close)
+            except Exception:
+                logger.exception("关闭状态库失败")
         shutdown_tracing()
 
     async def aclose(self) -> None:
+        try:
+            await self.mcp.aclose()
+        except Exception:
+            logger.exception("关闭 MCP 连接失败")
         """``stop()`` 的别名，贴合 ``async with`` / ``aclose`` 习惯。"""
         await self.stop()
 
@@ -926,5 +1017,5 @@ class MiniBot:
         await self.start()
         return self
 
-    async def __aexit__(self, exc_type, exc, tb) -> None:
+    async def __aexit__(self, _exc_type, _exc, _tb) -> None:
         await self.aclose()

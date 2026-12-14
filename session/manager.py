@@ -15,6 +15,8 @@ import json
 import logging
 import os
 import tempfile
+import threading
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -33,7 +35,9 @@ def _now_iso() -> str:
 def _prepare_storage_dir(path: str) -> None:
     """创建会话目录；新建时收紧到 0700，已存在且过宽时只告警不擅自改。"""
     existed = os.path.isdir(path)
-    os.makedirs(path, exist_ok=True, mode=0o700)
+    # 不要在 Windows 上传 mode：Python 3.13 会把它翻译成 DACL，受限令牌
+    # （服务、沙箱）下可能写出连自己都无法访问的目录。权限用 chmod 收。
+    os.makedirs(path, exist_ok=True)
     if os.name == "nt":
         return
     try:
@@ -176,6 +180,9 @@ class SessionManager:
         self._save_locks: dict[str, asyncio.Lock] = {}
         # 文件里出现过损坏行 / 缺少 system：下次保存走整文件重写
         self._needs_rewrite: set[str] = set()
+        # 工作区是会话之上的轻量分组；JSONL 后端用同目录 workspaces.json 持久化。
+        self._workspace_lock = threading.RLock()
+        self._workspace_file = os.path.join(storage_dir, "workspaces.json")
 
     def get_or_create(self, key: str) -> Session:
         """取会话：内存缓存 -> 磁盘恢复 -> 新建。"""
@@ -269,6 +276,39 @@ class SessionManager:
         self._saved_counts[session.key] = len(session.messages)
         await asyncio.to_thread(self._write_meta, session)
 
+    def exists(self, key: str) -> bool:
+        """会话是否已在内存或磁盘上存在（导入前的冲突检查）。"""
+        return (
+            key in self._cache
+            or os.path.exists(self._path(key))
+            or os.path.exists(self._meta_path(key))
+        )
+
+    async def import_session(
+        self,
+        key: str,
+        messages: list[Message],
+        *,
+        summary: str = "",
+        summary_messages: int = 0,
+    ) -> None:
+        """用导出的消息整体替换一个会话；按整文件重写落盘。"""
+        async with self._lock_for(key):
+            session = Session(
+                key=key,
+                messages=list(messages),
+                summary=summary,
+                summary_messages=int(summary_messages),
+            )
+            if not session.messages or session.messages[0].role != "system":
+                session.messages.insert(
+                    0, Message(role="system", content=self.system_prompt)
+                )
+            self._cache[key] = session
+            self._saved_counts[key] = 0
+            self._needs_rewrite.add(key)
+            await self._save_locked(session)
+
     async def evict(self, key: str) -> None:
         """把会话刷盘后移出内存缓存（空闲 worker 回收时调用）。"""
         async with self._lock_for(key):
@@ -287,6 +327,10 @@ class SessionManager:
         for path in (self._path(key), self._meta_path(key)):
             if os.path.exists(path):
                 os.remove(path)
+        data = self._read_workspaces()
+        if key in data.get("sessions", {}):
+            data["sessions"].pop(key, None)
+            self._write_workspaces(data)
 
     def list_sessions(self, prefix: str = "") -> list[dict[str, object]]:
         """列出已落盘会话的摘要（标题、更新时间、消息数）。
@@ -296,6 +340,7 @@ class SessionManager:
         只在内存里、尚未保存的会话也会被补进结果。
         """
         items: dict[str, dict[str, object]] = {}
+        workspace_map = self._read_workspaces().get("sessions", {})
         if os.path.isdir(self.storage_dir):
             for name in os.listdir(self.storage_dir):
                 if not name.endswith(".meta.json"):
@@ -314,6 +359,7 @@ class SessionManager:
                     "title": str(data.get("title") or "新对话"),
                     "updated_at": str(data.get("updated_at") or ""),
                     "messages": int(data.get("messages") or 0),
+                    "workspace": str(workspace_map.get(key) or "default"),
                 }
         for key, session in self._cache.items():
             if not key.startswith(prefix) or key in items:
@@ -323,6 +369,7 @@ class SessionManager:
                 "title": self._session_title(session),
                 "updated_at": "",
                 "messages": len(session.messages),
+                "workspace": str(workspace_map.get(key) or "default"),
             }
         return sorted(
             items.values(),
@@ -410,6 +457,124 @@ class SessionManager:
         finally:
             if os.path.exists(temp_path):
                 os.unlink(temp_path)
+
+    # ------------------------------------------------------------------
+    # 工作区
+    # ------------------------------------------------------------------
+    def _read_workspaces(self) -> dict:
+        with self._workspace_lock:
+            data: dict = {"workspaces": [], "sessions": {}}
+            if os.path.exists(self._workspace_file):
+                try:
+                    with open(self._workspace_file, encoding="utf-8") as handle:
+                        loaded = json.load(handle)
+                    if isinstance(loaded, dict):
+                        data = loaded
+                except (OSError, json.JSONDecodeError):
+                    logger.warning("工作区文件损坏，已回退默认工作区")
+            workspaces = [
+                item
+                for item in data.get("workspaces") or []
+                if isinstance(item, dict)
+                and isinstance(item.get("id"), str)
+                and isinstance(item.get("name"), str)
+            ]
+            if not any(item["id"] == "default" for item in workspaces):
+                workspaces.insert(0, {"id": "default", "name": "默认工作区"})
+            data["workspaces"] = workspaces
+            sessions = data.get("sessions")
+            data["sessions"] = sessions if isinstance(sessions, dict) else {}
+            return data
+
+    def _write_workspaces(self, data: dict) -> None:
+        with self._workspace_lock:
+            os.makedirs(self.storage_dir, exist_ok=True)
+            self._write_lines(
+                self._workspace_file,
+                [json.dumps(data, ensure_ascii=False, separators=(",", ":"))],
+            )
+
+    def list_workspaces(self) -> list[dict[str, object]]:
+        data = self._read_workspaces()
+        mapping = data.get("sessions", {})
+        counts: dict[str, int] = {}
+        for workspace_id in mapping.values():
+            counts[str(workspace_id)] = counts.get(str(workspace_id), 0) + 1
+        unassigned = 0
+        for item in self.list_sessions():
+            if item.get("key") not in mapping:
+                unassigned += 1
+        counts["default"] = counts.get("default", 0) + unassigned
+        result = []
+        for workspace in data["workspaces"]:
+            workspace_id = str(workspace["id"])
+            result.append(
+                {
+                    "id": workspace_id,
+                    "name": str(workspace["name"]),
+                    "sessions": int(counts.get(workspace_id, 0)),
+                }
+            )
+        return result
+
+    def create_workspace(self, name: str) -> dict[str, object]:
+        name = (name or "").strip()
+        if not name:
+            raise ValueError("工作区名称不能为空")
+        if len(name) > 40:
+            raise ValueError("工作区名称不能超过 40 个字符")
+        data = self._read_workspaces()
+        workspace_id = "ws_" + uuid.uuid4().hex[:8]
+        data["workspaces"].append({"id": workspace_id, "name": name})
+        self._write_workspaces(data)
+        return {"id": workspace_id, "name": name, "sessions": 0}
+
+    def rename_workspace(self, workspace_id: str, name: str) -> dict[str, object]:
+        name = (name or "").strip()
+        if not name:
+            raise ValueError("工作区名称不能为空")
+        if len(name) > 40:
+            raise ValueError("工作区名称不能超过 40 个字符")
+        data = self._read_workspaces()
+        for workspace in data["workspaces"]:
+            if workspace["id"] == workspace_id:
+                workspace["name"] = name
+                self._write_workspaces(data)
+                return {"id": workspace_id, "name": name}
+        raise ValueError("工作区不存在")
+
+    def delete_workspace(self, workspace_id: str) -> int:
+        if workspace_id == "default":
+            raise ValueError("默认工作区不能删除")
+        data = self._read_workspaces()
+        if not any(item["id"] == workspace_id for item in data["workspaces"]):
+            raise ValueError("工作区不存在")
+        keys = [
+            key
+            for key, value in data.get("sessions", {}).items()
+            if value == workspace_id
+        ]
+        data["workspaces"] = [
+            item for item in data["workspaces"] if item["id"] != workspace_id
+        ]
+        for key in keys:
+            data["sessions"].pop(key, None)
+        self._write_workspaces(data)
+        for key in keys:
+            self.delete(key)
+        return len(keys)
+
+    def move_session(self, key: str, workspace_id: str) -> None:
+        data = self._read_workspaces()
+        if workspace_id != "default" and not any(
+            item["id"] == workspace_id for item in data["workspaces"]
+        ):
+            raise ValueError("工作区不存在")
+        data["sessions"][key] = workspace_id
+        self._write_workspaces(data)
+
+    def session_workspace(self, key: str) -> str:
+        return str(self._read_workspaces().get("sessions", {}).get(key) or "default")
 
     def _path(self, key: str) -> str:
         return os.path.join(self.storage_dir, f"{safe_key(key)}.jsonl")

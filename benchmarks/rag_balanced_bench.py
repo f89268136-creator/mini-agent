@@ -11,9 +11,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import json
-import math
-import shutil
 import statistics
 import sys
 import time

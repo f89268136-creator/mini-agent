@@ -1,7 +1,7 @@
 """Mem0 记忆后端：用 LLM 抽取事实，并把向量写进本地 Qdrant。
 
 设计约束：
-- 只在 ``memory_backend=mem0`` 时由工厂实例化，未安装 mem0ai 不影响默认路径；
+- ``memory_backend=mem0`` 时为默认后端；未安装 mem0ai 时该后端不可用；
 - 复用项目已有的 OpenAI 兼容端点，不额外要求 Mem0 云账号；
 - 仍按 session_key 隔离：映射为 Mem0 的 user_id，agent_id 固定为 mini_agent；
 - Mem0 的同步调用可能阻塞，调用方（ContextBuilder）应放到线程里执行。
@@ -26,6 +26,29 @@ _AUTO_RECALL_LIMIT = 5
 _AUTO_RECENT_LIMIT = 5
 
 
+def _custom_instructions(categories: list[str] | None) -> str:
+    """把领域类别写进 Mem0 的 custom_instructions（其抽取提示里优先级最高）。"""
+    selected = [
+        item.strip() for item in (categories or []) if item and item.strip()
+    ][:12]
+    if not selected:
+        return (
+            "请用中文提取和保存长期记忆，保留用户原意，不要翻译成英文；"
+            "只保留稳定的事实、偏好和约定。"
+        )
+    lines = [
+        "请用中文提取和保存长期记忆，保留用户原意，不要翻译成英文。",
+        "这是学习与项目工作台，不要使用美食、旅行、日常爱好等通用生活类别。",
+        "每条事实必须归入下列领域类别之一，并在记忆文本开头用【类别】标注：",
+    ]
+    lines.extend(f"- {category}" for category in selected)
+    lines.append(
+        "只保留稳定的事实、偏好、约定、学习进度与项目约束；"
+        "寒暄、一次性闲聊和没有信息量的内容不要保存。"
+    )
+    return "\n".join(lines)
+
+
 class Mem0Store:
     """把 Mem0 的同步 API 适配成项目的 MemoryBackend 接口。"""
 
@@ -40,6 +63,7 @@ class Mem0Store:
         directory: str,
         max_entries: int = 200,
         enabled: bool = True,
+        custom_categories: list[str] | None = None,
     ) -> None:
         if not directory:
             raise ValueError("mem0_dir 不能为空")
@@ -94,10 +118,7 @@ class Mem0Store:
                 },
             },
             "history_db_path": os.path.abspath(os.path.join(directory, "history.db")),
-            "custom_instructions": (
-                "请用中文提取和保存长期记忆，保留用户原意，不要翻译成英文；"
-                "只保留稳定的事实、偏好和约定。"
-            ),
+            "custom_instructions": _custom_instructions(custom_categories),
         }
         try:
             self._memory = Memory.from_config(config)

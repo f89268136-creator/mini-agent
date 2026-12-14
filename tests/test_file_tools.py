@@ -122,6 +122,20 @@ class ShellToolTests(unittest.IsolatedAsyncioTestCase):
     async def test_run_shell_is_registered_as_async(self) -> None:
         self.assertTrue(REGISTRY["run_shell"].is_async)
 
+    async def test_run_shell_decodes_utf8_child_output(self) -> None:
+        # 子进程显式输出 UTF-8（常见的 CI / PYTHONIOENCODING 配置），
+        # Windows 的中文用户名路径不能因此变成乱码。
+        previous = os.environ.get("PYTHONIOENCODING")
+        os.environ["PYTHONIOENCODING"] = "utf-8"
+        try:
+            result = await run_shell(self._python("print('中文输出')"))
+        finally:
+            if previous is None:
+                os.environ.pop("PYTHONIOENCODING", None)
+            else:
+                os.environ["PYTHONIOENCODING"] = previous
+        self.assertIn("中文输出", result)
+
     async def test_run_shell_uses_workspace_and_truncates_output(self) -> None:
         result = await run_shell(self._python("import os; print(os.getcwd())"))
         self.assertIn("退出码 0", result)

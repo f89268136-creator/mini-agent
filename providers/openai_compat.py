@@ -45,6 +45,7 @@ class OpenAICompatProvider(LLMProvider):
         api_key: str | None = None,
         api_base: str = "https://api.openai.com/v1",
         timeout: float = 60.0,
+        temperature: float | None = None,
     ):
         self.model = model
         # 异步版 SDK 客户端：鉴权头、JSON 序列化、超时、连接复用仍由 SDK 统一处理，
@@ -52,6 +53,7 @@ class OpenAICompatProvider(LLMProvider):
         # 本地模型常不校验密钥，SDK 又要求 key 非空，因此缺省填 "EMPTY"。
         # max_retries=0：关闭 SDK 内建重试，避免与 RetryingProvider 叠加成
         # "3 × 3" 次请求；重试策略只在最外层实现一次。
+        self.temperature = temperature
         self.client = AsyncOpenAI(
             api_key=api_key or "EMPTY",
             base_url=api_base,
@@ -64,6 +66,8 @@ class OpenAICompatProvider(LLMProvider):
         messages: list[Message],
         tools: list[dict] | None = None,
         on_delta: DeltaCallback | None = None,
+        on_reasoning: DeltaCallback | None = None,
+        temperature: float | None = None,
     ) -> LLMResponse:
         # 1) 组装参数并 await 发起请求。
         #    这里刻意不写 try/except：超时、限流、连接失败由 SDK 抛什么就向上抛什么，
@@ -74,6 +78,9 @@ class OpenAICompatProvider(LLMProvider):
         }
         if tools:
             request_kwargs["tools"] = tools
+        effective_temperature = self.temperature if temperature is None else temperature
+        if effective_temperature is not None:
+            request_kwargs["temperature"] = float(effective_temperature)
 
         if on_delta is None:
             return await self._chat_once(request_kwargs)
@@ -88,7 +95,7 @@ class OpenAICompatProvider(LLMProvider):
             await on_delta(delta)
 
         try:
-            return await self._chat_stream(request_kwargs, emit)
+            return await self._chat_stream(request_kwargs, emit, on_reasoning)
         except APIStatusError as exc:
             # 不是所有兼容端点都支持 stream。还没输出任何内容时回退一次；
             # 已经输出过就不能再发第二遍，否则用户会看到重复文本。
@@ -109,12 +116,16 @@ class OpenAICompatProvider(LLMProvider):
         return self._parse_response(raw)
 
     async def _chat_stream(
-        self, request_kwargs: dict, on_delta: DeltaCallback
+        self,
+        request_kwargs: dict,
+        on_delta: DeltaCallback,
+        on_reasoning: DeltaCallback | None = None,
     ) -> LLMResponse:
         stream = await self.client.chat.completions.create(
             stream=True, **request_kwargs
         )
         content_parts: list[str] = []
+        reasoning_parts: list[str] = []
         tool_slots: dict[int, dict[str, str]] = {}
         finish_reason = "stop"
         usage: Usage | None = None
@@ -132,6 +143,13 @@ class OpenAICompatProvider(LLMProvider):
                 choice = choices[0]
                 delta = getattr(choice, "delta", None)
                 if delta is not None:
+                    thought = getattr(delta, "reasoning_content", None)
+                    if thought is None:
+                        thought = getattr(delta, "reasoning", None)
+                    if isinstance(thought, str) and thought:
+                        reasoning_parts.append(thought)
+                        if on_reasoning is not None:
+                            await on_reasoning(thought)
                     text = getattr(delta, "content", None)
                     if isinstance(text, str) and text:
                         content_parts.append(text)
@@ -178,6 +196,7 @@ class OpenAICompatProvider(LLMProvider):
         ]
         return LLMResponse(
             content="".join(content_parts) or None,
+            reasoning="".join(reasoning_parts) or None,
             tool_calls=tool_calls,
             finish_reason=finish_reason,
             usage=usage,
@@ -208,8 +227,12 @@ class OpenAICompatProvider(LLMProvider):
                 completion_tokens=raw.usage.completion_tokens,
                 total_tokens=raw.usage.total_tokens,
             )
+        reasoning = getattr(message, "reasoning_content", None)
+        if not isinstance(reasoning, str) or not reasoning:
+            reasoning = getattr(message, "reasoning", None)
         return LLMResponse(
             content=message.content,
+            reasoning=reasoning if isinstance(reasoning, str) else None,
             tool_calls=tool_calls,
             finish_reason=choice.finish_reason or "stop",
             usage=usage,
@@ -283,6 +306,8 @@ class RetryingProvider(LLMProvider):
         messages: list[Message],
         tools: list[dict] | None = None,
         on_delta: DeltaCallback | None = None,
+        on_reasoning: DeltaCallback | None = None,
+        temperature: float | None = None,
     ) -> LLMResponse:
         for attempt in range(1, self.max_attempts + 1):
             is_last = attempt >= self.max_attempts
@@ -295,11 +320,14 @@ class RetryingProvider(LLMProvider):
                 await on_delta(delta)
 
             try:
-                response = await self.inner.chat(
-                    messages,
-                    tools,
-                    on_delta=emit if on_delta is not None else None,
-                )
+                inner_kwargs: dict = {
+                    "on_delta": emit if on_delta is not None else None,
+                }
+                if on_reasoning is not None:
+                    inner_kwargs["on_reasoning"] = on_reasoning
+                if temperature is not None:
+                    inner_kwargs["temperature"] = temperature
+                response = await self.inner.chat(messages, tools, **inner_kwargs)
             except Exception as exc:
                 # 已经流式输出过就不能重试：再发一次会让用户看到重复文本。
                 if is_last or emitted or not _is_transient_error(exc):
@@ -382,6 +410,7 @@ def build_provider(config) -> LLMProvider:
         api_key=getattr(config, "api_key", None),
         api_base=getattr(config, "api_base", None) or "https://api.openai.com/v1",
         timeout=getattr(config, "timeout", None) or 60.0,
+        temperature=getattr(config, "temperature", None),
     )
     retry_base_delay = getattr(config, "retry_base_delay", None)
     return RetryingProvider(

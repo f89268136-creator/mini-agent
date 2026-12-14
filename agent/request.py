@@ -20,6 +20,8 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Iterator
 
 ApprovalCallback = Callable[[str, dict], Awaitable[bool]]
+# 结构化人工决策：接收 InteractionRequest，返回 InteractionResult。
+InteractionCallback = Callable[[Any], Awaitable[Any]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,6 +35,8 @@ class RequestContext:
     background_ready: bool = False
     # 有副作用工具的执行确认；None 表示当前渠道没有确认能力，按拒绝处理。
     approval: ApprovalCallback | None = None
+    # 结构化人工决策（敏感数据确认 / 方案澄清）；None 表示渠道不支持，按拒绝处理。
+    interaction: InteractionCallback | None = None
     # 意图识别结果（IntentDecision）；工具只读，不能由模型伪造。
     intent: Any | None = None
 

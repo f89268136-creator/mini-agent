@@ -281,6 +281,10 @@ def _check_feishu(config) -> CheckResult:
 
 def _check_state_dirs(config) -> CheckResult:
     targets = [("sessions_dir", config.sessions_dir)]
+    if config.session_backend == "sqlite":
+        targets.append(
+            ("state_db", os.path.dirname(os.path.abspath(config.state_db_path)) or ".")
+        )
     if config.memory_enabled:
         targets.append(("memory_dir", config.memory_dir))
         if config.memory_backend == "mem0":

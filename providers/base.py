@@ -7,7 +7,9 @@
 
 from __future__ import annotations
 
+import base64
 from abc import ABC, abstractmethod
+from pathlib import Path
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
@@ -30,6 +32,30 @@ class ToolCall:
     arguments: str
 
 
+_MAX_INLINE_IMAGE_BYTES = 5 * 1024 * 1024
+_IMAGE_MIME = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+}
+
+
+def _image_data_url(source: str) -> str:
+    """把本地图片路径转成 data URL；已有的 data URL 原样返回。"""
+    if source.startswith("data:"):
+        return source
+    path = Path(source).expanduser()
+    data = path.read_bytes()
+    if len(data) > _MAX_INLINE_IMAGE_BYTES:
+        raise ValueError(
+            f"图片超过 {_MAX_INLINE_IMAGE_BYTES // (1024 * 1024)} MB 上限: {path.name}"
+        )
+    mime = _IMAGE_MIME.get(path.suffix.lower(), "image/jpeg")
+    return f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
+
+
 @dataclass
 class Message:
     """一条对话消息，role 决定它是谁说的。
@@ -49,6 +75,8 @@ class Message:
     tool_calls: list[ToolCall] | None = None
     tool_call_id: str | None = None
     metadata: dict | None = None
+    # 本地图片路径或 data URL；仅在 vision 开启时由 AgentLoop 填充。
+    images: list[str] | None = None
 
     def to_dict(self, *, include_metadata: bool = False) -> dict:
         """转成 OpenAI /chat/completions 接口要求的 JSON 结构。
@@ -56,7 +84,17 @@ class Message:
         会话落盘时传 ``include_metadata=True``，请求模型时保持默认值，
         确保兼容端点只收到标准字段。
         """
-        d: dict = {"role": self.role, "content": self.content}
+        content: object = self.content
+        if self.images:
+            parts: list[dict] = []
+            if self.content:
+                parts.append({"type": "text", "text": self.content})
+            for image in self.images:
+                parts.append(
+                    {"type": "image_url", "image_url": {"url": _image_data_url(image)}}
+                )
+            content = parts
+        d: dict = {"role": self.role, "content": content}
         if self.tool_calls:
             d["tool_calls"] = [
                 {
@@ -116,6 +154,8 @@ class LLMResponse:
     finish_reason: str = "stop"
     # 兼容端点（本地模型、各种网关）不一定返回用量，缺省 None，统计代码要容忍。
     usage: Usage | None = None
+    # 部分模型把思维链放在独立的 reasoning_content 字段；没有则为 None。
+    reasoning: str | None = None
 
     @property
     def has_tool_calls(self) -> bool:
@@ -159,6 +199,8 @@ class LLMProvider(ABC):
         messages: list[Message],
         tools: list[dict] | None = None,
         on_delta: DeltaCallback | None = None,
+        on_reasoning: DeltaCallback | None = None,
+        temperature: float | None = None,
     ) -> LLMResponse:
         ...
 

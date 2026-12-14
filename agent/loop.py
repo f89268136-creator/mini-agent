@@ -18,7 +18,12 @@ SDK 直调 ``handle_text`` 时也会获取同一把会话锁，因此并发调�
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import inspect
+import json
 import logging
+import threading
+import time
 from typing import TYPE_CHECKING
 
 from ..bus import InboundMessage, MessageBus, OutboundMessage
@@ -27,8 +32,18 @@ from ..memory.scope import memory_scope
 from ..memory.store import get_memory_store
 from ..providers.base import DeltaCallback, Message, Usage
 from ..session import SessionManager
+from ..session.manager import _message_from_dict
 from ..session.todo import get_todo_store
+from ..state.runs import RunJournal, RunRecord
 from ..utils.errors import format_exception
+from ..utils.observability import (
+    current_request_id,
+    log_event,
+    reset_request_id,
+    reset_turn_id,
+    set_request_id,
+    set_turn_id,
+)
 from ..utils.tracing import (
     record_answer,
     record_turn_context,
@@ -37,10 +52,13 @@ from ..utils.tracing import (
 )
 from .commands import CommandContext, CommandRegistry
 from .checkpoint import CheckpointStore, RunCheckpoint, reset_checkpoint, set_checkpoint
+from .ratelimit import DailyTokenBudget, RateLimiter
 from .context import ContextBuilder, split_user_turns
+from .interaction import InteractionBroker
 from .intent import IntentDecision, IntentRouter
 from .request import ApprovalCallback, RequestContext, request_scope
 from .runner import AgentRunner, EventCallback
+from .turn_state import TurnState
 from .skills import Skill, SkillRegistry, configure_skill_registry
 from .subagent import SubagentManager, SubagentResult, configure_subagent_manager
 from .token_budget import estimate_messages_tokens
@@ -76,12 +94,67 @@ def _format_citation_block(citations: list[dict]) -> str:
         source = str(item.get("source") or "未知")
         start = int(item.get("start_line") or 0)
         end = int(item.get("end_line") or 0)
+        page = int(item.get("page") or 0)
+        sheet = str(item.get("sheet") or "")
+        row_start = int(item.get("row_start") or 0)
+        row_end = int(item.get("row_end") or 0)
+        parts = []
+        if page:
+            parts.append(f"第{page}页")
+        if sheet:
+            span = f"第{row_start}行" if row_start == row_end else f"第{row_start}-{row_end}行"
+            parts.append(f"sheet={sheet} {span}" if row_start else f"sheet={sheet}")
         if start and end:
             span = f"第{start}行" if start == end else f"第{start}-{end}行"
-            lines.append(f"- [来源: {source} {span}]")
-        else:
-            lines.append(f"- [来源: {source}]")
+            parts.append(span)
+        suffix = " " + " ".join(parts) if parts else ""
+        lines.append(f"- [来源: {source}{suffix}]")
     return "\n\n" + "\n".join(lines)
+
+
+def _fill_unknown_tools(
+    messages: list[Message],
+    ledger: dict[str, tuple[str, bool, str]] | None = None,
+) -> list[Message]:
+    """给中断时没有结果的 tool_call 补一条 tool 消息。
+
+    优先使用工具账本里已落账的结果（说明崩溃前其实执行完了），这样续跑时
+    模型能拿到真实结果，runner 也会因为“已有 tool 消息”而跳过重复执行；
+    账本里也没有的调用才补“结果未知”。
+    """
+    answered = {
+        message.tool_call_id
+        for message in messages
+        if message.role == "tool" and message.tool_call_id
+    }
+    completed: list[Message] = []
+    for message in messages:
+        completed.append(message)
+        if message.role != "assistant" or not message.tool_calls:
+            continue
+        for call in message.tool_calls:
+            if call.id in answered:
+                continue
+            entry = ledger.get(call.id) if ledger else None
+            if entry is not None and entry[0] == call.name:
+                ok, result = entry[1], entry[2]
+                content = (
+                    f"{result}\n\n"
+                    "（该工具在上次中断前已执行，续跑复用账本结果，未重复执行）"
+                )
+                if not ok:
+                    content = f"[此前执行失败] {content}"
+            else:
+                content = (
+                    f"工具 {call.name} 在上次进程中断时结果未知"
+                    f"（call_id={call.id}）。为避免重复副作用，未重复执行；"
+                    "如仍需执行，请重新调用。"
+                )
+            completed.append(
+                Message(role="tool", content=content, tool_call_id=call.id)
+            )
+            answered.add(call.id)
+    return completed
 
 
 def _merge_tool_events(events: list[dict]) -> list[dict]:
@@ -131,6 +204,7 @@ class AgentLoop:
         context: ContextBuilder | None = None,
         subagents: SubagentManager | None = None,
         stream: bool = True,
+        vision_enabled: bool = False,
         prompt_max_tokens: int = 8_000,
         context_compact_ratio: float = 0.8,
         context_keep_turns: int = 4,
@@ -143,6 +217,11 @@ class AgentLoop:
         checkpoint_dir: str = ".mini_agent_checkpoints",
         checkpoint_max_file_mb: int = 50,
         intent_router: IntentRouter | None = None,
+        run_journal: RunJournal | None = None,
+        resume_enabled: bool = True,
+        rate_limit_per_minute: int = 0,
+        rate_limit_burst: int = 0,
+        daily_token_budget: int = 0,
     ):
         if session_idle_timeout < 0:
             raise ValueError("session_idle_timeout 必须 >= 0")
@@ -173,6 +252,8 @@ class AgentLoop:
         self.runner = runner
         self.sessions = sessions
         self.channels: dict[str, Channel] = channels or {}
+        # 结构化人工决策：把请求转给当前渠道并施加超时。
+        self.interactions = InteractionBroker(self.channels.get)
         self.session_idle_timeout = session_idle_timeout
         self.max_input_chars = max_input_chars
         self.max_active_sessions = max_active_sessions
@@ -189,6 +270,8 @@ class AgentLoop:
         self.subagents = subagents
         # 总线路径是否把模型增量转发给渠道；SDK 由调用方显式传 on_delta 控制。
         self.stream = stream
+        # 视觉输入开关：关闭时图片被忽略并提示用户，避免把图片发给纯文本模型。
+        self.vision_enabled = bool(vision_enabled)
         # 请求前 token 预算与自动压缩：0 表示只按字符裁剪，不做摘要式压缩。
         self.prompt_max_tokens = prompt_max_tokens
         self.context_compact_ratio = context_compact_ratio
@@ -207,6 +290,21 @@ class AgentLoop:
         self.checkpoint_max_file_mb = int(checkpoint_max_file_mb)
         self.checkpoint_store = CheckpointStore(self.checkpoint_dir)
         self.intent_router = intent_router
+        # 回合日志：running 状态跨进程保留，启动时从这里继续。
+        self.run_journal = run_journal
+        self.resume_enabled = bool(resume_enabled) and run_journal is not None
+        self._live_runs: set[str] = set()
+        self._resume_task: asyncio.Task[None] | None = None
+        # 实时观测：当前正在执行的回合摘要，供 /api/status 展示。
+        # HTTP 线程会读，事件循环会写，必须加锁拷贝。
+        self._turn_info: dict[str, dict] = {}
+        self._turn_info_lock = threading.Lock()
+        self._counters = {
+            "turns_total": 0,
+            "turns_failed": 0,
+            "tool_calls_total": 0,
+            "tokens_total": 0,
+        }
         # load_skill 工具通过进程级注册表按名读正文；一次进程只应装配一套技能目录。
         configure_skill_registry(skills)
         self._register_builtin_commands()
@@ -229,6 +327,12 @@ class AgentLoop:
 
         self._inbound_task: asyncio.Task[None] | None = None
         self._outbound_task: asyncio.Task[None] | None = None
+        # 速率限制按 sender 计（频道内唯一标识）；token 预算按自然日累计，
+        # 有 run_journal 时落到其 SQLite 的 meta 表，重启不丢。
+        self.rate_limiter = RateLimiter(rate_limit_per_minute, rate_limit_burst)
+        self.token_budget = DailyTokenBudget(
+            daily_token_budget, getattr(run_journal, "db", None)
+        )
         # 出站队列已取走、但 channel.send 还没结束：停机时必须等它发完，
         # 否则队列看起来是空的，取消分发器会丢掉最后一条回复。
         self._outbound_busy = False
@@ -261,6 +365,7 @@ class AgentLoop:
         """总线路径入口：把渠道信息拆开后交给统一的文本处理逻辑。"""
         stream_sink: DeltaCallback | None = None
         event_sink: EventCallback | None = None
+        reasoning_sink: DeltaCallback | None = None
         if self.stream and self._running and inbound.channel in self.channels:
             async def publish_delta(delta: str) -> None:
                 # 增量也走总线，渠道按自己的协议决定追加显示还是忽略。
@@ -284,8 +389,19 @@ class AgentLoop:
                     )
                 )
 
+            async def publish_reasoning(delta: str) -> None:
+                await self.bus.publish_outbound(
+                    OutboundMessage(
+                        channel=inbound.channel,
+                        to=inbound.sender,
+                        text="",
+                        event={"type": "reasoning", "delta": delta},
+                    )
+                )
+
             stream_sink = publish_delta
             event_sink = publish_event
+            reasoning_sink = publish_reasoning
         return await self.handle_text(
             channel=inbound.channel,
             sender=inbound.sender,
@@ -293,6 +409,10 @@ class AgentLoop:
             session_key=inbound.session_key,
             on_delta=stream_sink,
             on_event=event_sink,
+            images=inbound.images,
+            temperature=inbound.temperature,
+            on_reasoning=reasoning_sink,
+            request_id=inbound.request_id,
         )
 
     async def handle_text(
@@ -304,10 +424,15 @@ class AgentLoop:
         on_delta: DeltaCallback | None = None,
         on_event: EventCallback | None = None,
         approval: ApprovalCallback | None = None,
+        images: list[str] | None = None,
+        temperature: float | None = None,
+        on_reasoning: DeltaCallback | None = None,
+        request_id: str = "",
     ) -> OutboundMessage:
         """处理一条文本消息（命令 / ReAct / 持久化），返回出站消息。"""
         key = session_key or f"{channel}:{sender}"
         task = asyncio.current_task()
+        request_token = set_request_id(request_id) if request_id else None
         if task is not None:
             self._active_turns[key] = task
         try:
@@ -320,8 +445,13 @@ class AgentLoop:
                     on_delta,
                     on_event,
                     approval,
+                    images=images,
+                    temperature=temperature,
+                    on_reasoning=on_reasoning,
                 )
         finally:
+            if request_token is not None:
+                reset_request_id(request_token)
             if task is not None and self._active_turns.get(key) is task:
                 self._active_turns.pop(key, None)
 
@@ -405,6 +535,22 @@ class AgentLoop:
         if stream is not None:
             self.stream = bool(stream)
 
+    def configure_rate_limit(
+        self,
+        *,
+        per_minute: int | None = None,
+        burst: int | None = None,
+        daily_token_budget: int | None = None,
+    ) -> None:
+        """热更新限流与预算；预算只改上限，不清空当日累计。"""
+        if per_minute is not None or burst is not None:
+            self.rate_limiter = RateLimiter(
+                per_minute if per_minute is not None else self.rate_limiter.per_minute,
+                burst if burst is not None else self.rate_limiter.burst,
+            )
+        if daily_token_budget is not None:
+            self.token_budget.limit = max(0, int(daily_token_budget))
+
     def take_failed_side_effects(self, session_key: str) -> list[str] | None:
         """取出并清空上一失败回合已执行的副作用工具名；没有则返回 None。"""
         return self._failed_side_effects.pop(session_key, None)
@@ -418,7 +564,22 @@ class AgentLoop:
         on_delta: DeltaCallback | None = None,
         on_event: EventCallback | None = None,
         approval: ApprovalCallback | None = None,
+        images: list[str] | None = None,
+        temperature: float | None = None,
+        on_reasoning: DeltaCallback | None = None,
     ) -> OutboundMessage:
+        if temperature is not None:
+            try:
+                temperature = float(temperature)
+            except (TypeError, ValueError):
+                temperature = None
+            if temperature is not None and not 0 <= temperature <= 2:
+                temperature = None
+        images = [str(item) for item in (images or []) if str(item).strip()]
+        if images and not self.vision_enabled:
+            note = f"[用户附带了 {len(images)} 张图片，但当前未开启视觉输入]"
+            text = f"{text}\n\n{note}" if text.strip() else note
+            images = []
         if len(text) > self.max_input_chars:
             return OutboundMessage(
                 channel=channel,
@@ -427,6 +588,29 @@ class AgentLoop:
                     f"输入过长：{len(text)} 字符，超过上限 {self.max_input_chars} 字符。"
                     "请精简后重试。"
                 ),
+            )
+
+        allowed, retry_after = self.rate_limiter.allow(sender)
+        if not allowed:
+            return OutboundMessage(
+                channel=channel,
+                to=sender,
+                text=(
+                    f"请求过于频繁：已超出每分钟 {self.rate_limiter.per_minute} 条的"
+                    f"上限，请 {retry_after:g} 秒后重试。"
+                ),
+                retryable=True,
+            )
+        if self.token_budget.exceeded():
+            return OutboundMessage(
+                channel=channel,
+                to=sender,
+                text=(
+                    "今日 token 预算已用完"
+                    f"（上限 {self.token_budget.limit:,}）；"
+                    "明日起自动恢复，或调大 daily_token_budget 后重试。"
+                ),
+                retryable=True,
             )
 
         command = text.strip()
@@ -502,14 +686,30 @@ class AgentLoop:
                         f"{extra_system}\n\n{intent_decision.prompt_hint}"
                     ).strip()
 
+        try:
+            from .tools.computer_use import reset_action_budget
+
+            reset_action_budget(key)
+        except Exception:
+            logger.debug("重置 computer use 动作预算失败", exc_info=True)
+
         session = self.sessions.get_or_create(key)
         # 先压缩更早的回合，再把本轮用户消息加入历史，避免把当前问题摘要掉。
         await self._maybe_compact(session, key)
         baseline = len(session.messages)
-        session.add_message(Message(role="user", content=text))
+        session.add_message(
+            Message(role="user", content=text, images=images or None)
+        )
         tool_events: list[dict] = []
+        turn_state = TurnState(key)
         checkpoint: RunCheckpoint | None = None
         checkpoint_token = None
+        # 回合日志的 id：在 prompt 定稿后创建；进程崩溃时它会留在 running。
+        run_id: str | None = None
+        turn_started = time.perf_counter()
+        turn_token = None
+        turn_iterations = 0
+        self._counters["turns_total"] += 1
         if self.checkpoint_enabled:
             try:
                 checkpoint = self.checkpoint_store.create(
@@ -543,6 +743,11 @@ class AgentLoop:
 
                     approval_callback = ask_channel
 
+            async def ask_interaction(request):
+                return await self.interactions.ask(
+                    channel=channel, sender=sender, session_key=key, request=request
+                )
+
             # background_ready 只在总线分发器运行且该渠道已装配时为真：
             # SDK 直接 chat() 时没有出站消费者，后台结果无法送达，spawn 会提示改用 delegate。
             request_context = RequestContext(
@@ -551,6 +756,7 @@ class AgentLoop:
                 session_key=key,
                 background_ready=self._running and channel in self.channels,
                 approval=approval_callback,
+                interaction=ask_interaction,
                 intent=intent_decision,
             )
             emitted = False
@@ -566,7 +772,38 @@ class AgentLoop:
                 await on_delta(delta)
 
             async def collect_event(event: dict) -> None:
+                turn_state.record_event(event)
                 tool_events.append(event)
+                if event.get("type") == "tool_start":
+                    self._update_turn_info(
+                        key, phase="tool", last_tool=str(event.get("name") or "")
+                    )
+                elif event.get("type") == "tool_end":
+                    self._update_turn_info(
+                        key, phase="thinking", last_tool=str(event.get("name") or "")
+                    )
+                    if run_id is not None and self.run_journal is not None:
+                        try:
+                            self.run_journal.event(
+                                run_id,
+                                "tool_side_effect",
+                                {
+                                    "id": event.get("id"),
+                                    "name": event.get("name"),
+                                    "ok": event.get("ok"),
+                                    "kind": event.get("side_effect_kind"),
+                                    "unknown": event.get("side_effect_unknown"),
+                                    "request_id": current_request_id(),
+                                },
+                            )
+                            self.run_journal.tool_meta(
+                                run_id,
+                                str(event.get("id") or ""),
+                                side_effect_kind=str(event.get("side_effect_kind") or ""),
+                                request_id=current_request_id(),
+                            )
+                        except Exception:
+                            logger.exception("工具副作用审计写入失败")
                 if checkpoint is not None:
                     try:
                         if (
@@ -598,6 +835,22 @@ class AgentLoop:
                         logger.warning(
                             "更新 checkpoint 工具状态失败", exc_info=True
                         )
+                if (
+                    event.get("type") == "tool_end"
+                    and run_id is not None
+                    and self.run_journal is not None
+                ):
+                    # 工具级审计：谁在哪个回合调了什么、结果如何，供事后追查。
+                    try:
+                        self.run_journal.tool_done(
+                            run_id,
+                            str(event.get("id") or event.get("name") or ""),
+                            str(event.get("name") or ""),
+                            str(event.get("result") or ""),
+                            ok=bool(event.get("ok")),
+                        )
+                    except Exception:
+                        logger.warning("写入工具审计记录失败", exc_info=True)
                 if on_event is not None:
                     await on_event(event)
 
@@ -649,11 +902,93 @@ class AgentLoop:
                         ),
                         history_excerpt=render_history_excerpt(prompt),
                     )
+                    if self.run_journal is not None:
+                        intent_payload = None
+                        if intent_decision is not None:
+                            intent_payload = {"route": intent_decision.route}
+                            slots = getattr(intent_decision, "slots", None)
+                            if isinstance(slots, dict):
+                                intent_payload.update(
+                                    {str(name): value for name, value in slots.items()}
+                                )
+                        try:
+                            run_id = self.run_journal.start(
+                                session_key=key,
+                                channel=channel,
+                                sender=sender,
+                                user_text=text,
+                                prompt=prompt,
+                                prompt_start=start,
+                                baseline=baseline,
+                                intent=intent_payload,
+                                request_id=current_request_id(),
+                            )
+                            self._live_runs.add(run_id)
+                            turn_state.run_id = run_id
+                            self._set_turn_info(
+                                key,
+                                {
+                                    "run_id": run_id,
+                                    "turn_id": run_id,
+                                    "session": key,
+                                    "channel": channel,
+                                    "sender": sender,
+                                    "started_at": time.time(),
+                                    "phase": "thinking",
+                                    "iteration": 0,
+                                    "last_tool": "",
+                                },
+                            )
+                        except Exception:
+                            logger.exception("创建回合日志失败，本轮不参与断点恢复")
+                            run_id = None
+
+                    if run_id is not None:
+                        turn_token = set_turn_id(run_id)
+                    log_event(
+                        logger,
+                        "turn.start",
+                        session=key,
+                        channel=channel,
+                        run=run_id,
+                        chars=len(text),
+                        intent=intent_payload if run_id is not None else None,
+                    )
+
+                    def journal_tool_end(
+                        call: object, ok: bool, result: str
+                    ) -> None:
+                        if run_id is None or self.run_journal is None:
+                            return
+                        try:
+                            self.run_journal.tool_done(
+                                run_id,
+                                getattr(call, "id", ""),
+                                getattr(call, "name", ""),
+                                result,
+                                ok=ok,
+                                request_id=current_request_id(),
+                            )
+                        except Exception:
+                            logger.exception("工具账本写入失败")
+
+                    def journal_step(messages: list[Message]) -> None:
+                        nonlocal turn_iterations
+                        turn_iterations += 1
+                        self._update_turn_info(key, iteration=turn_iterations)
+                        if run_id is None or self.run_journal is None:
+                            return
+                        self.run_journal.step(run_id, messages)
+
                     answer = await self._run_turn(
                         prompt,
                         emit if on_delta is not None else None,
                         collect_event,
                         usage,
+                        on_step=journal_step,
+                        on_tool_end=journal_tool_end,
+                        temperature=temperature,
+                        on_reasoning=on_reasoning,
                     )
                     citations = citation_payload(citation_hits)
                     if citations and not _has_citation(answer):
@@ -692,7 +1027,56 @@ class AgentLoop:
                 new_messages[-1].metadata = metadata
 
             await self.sessions.save(session)
-        except BaseException:
+            if run_id is not None and self.run_journal is not None:
+                try:
+                    self.run_journal.finish(
+                        run_id,
+                        "completed",
+                        answer=answer,
+                        usage=usage.as_dict() if usage else None,
+                    )
+                except Exception:
+                    logger.exception("回合完成状态写入失败")
+            if usage:
+                self._counters["tokens_total"] += int(usage.total_tokens)
+                self.token_budget.add(int(usage.total_tokens))
+            tool_end_count = sum(
+                1 for event in tool_events if event.get("type") == "tool_end"
+            )
+            self._counters["tool_calls_total"] += tool_end_count
+            log_event(
+                logger,
+                "turn.end",
+                session=key,
+                channel=channel,
+                run=run_id,
+                duration_ms=round((time.perf_counter() - turn_started) * 1000, 1),
+                iterations=turn_iterations,
+                tools=tool_end_count,
+                answer_chars=len(answer),
+                usage=usage.as_dict() if usage else None,
+            )
+        except BaseException as exc:
+            self._counters["turns_failed"] += 1
+            log_event(
+                logger,
+                "turn.failed",
+                level=logging.ERROR,
+                session=key,
+                channel=channel,
+                run=run_id,
+                duration_ms=round((time.perf_counter() - turn_started) * 1000, 1),
+                error=f"{type(exc).__name__}: {exc}"[:500],
+            )
+            if run_id is not None and self.run_journal is not None:
+                try:
+                    self.run_journal.finish(
+                        run_id,
+                        "failed",
+                        error=f"{type(exc).__name__}: {exc}"[:2_000],
+                    )
+                except Exception:
+                    logger.exception("回合失败状态写入失败")
             # 回合失败（模型报错、超时、取消）时不把这条 user 消息留在历史里，
             # 否则下一轮会出现"用户连说两句却没有回答"的伪上下文。
             if checkpoint is not None:
@@ -716,23 +1100,35 @@ class AgentLoop:
                     )
             # 已经成功执行的副作用工具无法随历史回滚；记下来，重试前必须提醒
             # 用户，避免"重试一次就再写一遍文件 / 再执行一遍命令"。
-            side_effects = sorted(
-                {
-                    str(event.get("name"))
-                    for event in tool_events
-                    if event.get("type") == "tool_end"
-                    and (
-                        (event.get("ok") and event.get("side_effect"))
-                        or event.get("side_effect_unknown")
-                    )
-                }
-            )
+            side_effects = turn_state.failed_names()
             if side_effects:
                 self._failed_side_effects[key] = side_effects
+                log_event(
+                    logger,
+                    "turn.side_effects",
+                    level=logging.WARNING,
+                    session=key,
+                    run=run_id,
+                    details=turn_state.failed_details(),
+                )
+                if run_id is not None and self.run_journal is not None:
+                    try:
+                        self.run_journal.event(
+                            run_id,
+                            "turn_side_effects",
+                            {"details": turn_state.failed_details()},
+                        )
+                    except Exception:
+                        logger.exception("回合副作用审计写入失败")
             else:
                 self._failed_side_effects.pop(key, None)
             raise
         finally:
+            if run_id is not None:
+                self._live_runs.discard(run_id)
+            self._pop_turn_info(key)
+            if turn_token is not None:
+                reset_turn_id(turn_token)
             if checkpoint_token is not None:
                 reset_checkpoint(checkpoint_token)
 
@@ -767,12 +1163,34 @@ class AgentLoop:
         on_delta: DeltaCallback | None,
         on_event: EventCallback | None = None,
         usage: Usage | None = None,
+        on_step=None,
+        on_tool_end=None,
+        temperature: float | None = None,
+        on_reasoning: DeltaCallback | None = None,
     ) -> str:
         """在全局并发额度内执行一轮 ReAct，并对整轮施加 deadline。"""
         if self._turn_slots is None:
-            return await self._with_turn_deadline(prompt, on_delta, on_event, usage)
+            return await self._with_turn_deadline(
+                prompt,
+                on_delta,
+                on_event,
+                usage,
+                on_step,
+                on_tool_end,
+                temperature,
+                on_reasoning,
+            )
         async with self._turn_slots:
-            return await self._with_turn_deadline(prompt, on_delta, on_event, usage)
+            return await self._with_turn_deadline(
+                prompt,
+                on_delta,
+                on_event,
+                usage,
+                on_step,
+                on_tool_end,
+                temperature,
+                on_reasoning,
+            )
 
     async def _with_turn_deadline(
         self,
@@ -780,13 +1198,26 @@ class AgentLoop:
         on_delta: DeltaCallback | None,
         on_event: EventCallback | None,
         usage: Usage | None,
+        on_step=None,
+        on_tool_end=None,
+        temperature: float | None = None,
+        on_reasoning: DeltaCallback | None = None,
     ) -> str:
-        run = self.runner.run(
-            prompt,
-            on_delta=on_delta,
-            on_event=on_event,
-            usage=usage,
-        )
+        kwargs: dict = {
+            "on_delta": on_delta,
+            "on_event": on_event,
+            "usage": usage,
+        }
+        # 兼容自定义/旧版 runner：它没有 on_step 时只是不落断点，不影响本轮。
+        if on_step is not None and self._runner_supports_step():
+            kwargs["on_step"] = on_step
+        if on_tool_end is not None and self._runner_supports_param("on_tool_end"):
+            kwargs["on_tool_end"] = on_tool_end
+        if temperature is not None and self._runner_supports_param("temperature"):
+            kwargs["temperature"] = temperature
+        if on_reasoning is not None and self._runner_supports_param("on_reasoning"):
+            kwargs["on_reasoning"] = on_reasoning
+        run = self.runner.run(prompt, **kwargs)
         if self.turn_timeout <= 0:
             return await run
         try:
@@ -1331,6 +1762,10 @@ class AgentLoop:
         self._outbound_task = asyncio.create_task(
             self._outbound_dispatcher(), name="mini-agent-outbound"
         )
+        if self.resume_enabled:
+            self._resume_task = asyncio.create_task(
+                self._auto_resume(), name="mini-agent-resume"
+            )
 
     async def _inbound_dispatcher(self) -> None:
         """从总线取消息，按 session_key 入队。
@@ -1487,6 +1922,11 @@ class AgentLoop:
             except Exception:
                 logger.exception("停机时取消子代理失败")
 
+        if self._resume_task is not None:
+            resume_task, self._resume_task = self._resume_task, None
+            resume_task.cancel()
+            await asyncio.gather(resume_task, return_exceptions=True)
+
         inbound_task, outbound_task = self._inbound_task, self._outbound_task
         self._inbound_task = self._outbound_task = None
 
@@ -1529,7 +1969,38 @@ class AgentLoop:
         self._session_locks.clear()
         self._active_turns.clear()
         self._stop_requests.clear()
+        with self._turn_info_lock:
+            self._turn_info.clear()
+        self._live_runs.clear()
         self._running = False
+
+    def _runner_supports_param(self, name: str) -> bool:
+        """判断当前 runner 的 run() 是否接受某个关键字参数。"""
+        run = getattr(self.runner, "run", None)
+        if run is None:
+            return False
+        try:
+            parameters = inspect.signature(run).parameters
+        except (TypeError, ValueError):
+            return False
+        return name in parameters or any(
+            parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters.values()
+        )
+
+    def _runner_supports_step(self) -> bool:
+        """判断当前 runner 是否接受 on_step；测试桩/旧实现不应因此报错。"""
+        run = getattr(self.runner, "run", None)
+        if run is None:
+            return False
+        try:
+            parameters = inspect.signature(run).parameters
+        except (TypeError, ValueError):
+            return False
+        return "on_step" in parameters or any(
+            parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters.values()
+        )
 
     async def _wait_outbound_idle(self) -> None:
         """队列为空且没有正在发送的消息，才算出站真正排空。"""
@@ -1544,8 +2015,8 @@ class AgentLoop:
         return sum(1 for task in self._worker_tasks.values() if not task.done())
 
     def stats(self) -> dict[str, int]:
-        """供日志/监控采集的轻量运行指标。"""
-        return {
+        """供日志/监控采集的轻量运行指标（/api/status 与 /api/metrics）。"""
+        data: dict[str, int] = {
             "active_sessions": self.session_worker_count(),
             "active_turns": sum(1 for task in self._active_turns.values() if not task.done()),
             "subagents": (
@@ -1555,6 +2026,304 @@ class AgentLoop:
             "outbound_queue": self.bus.outbound_size(),
             "outbound_busy": int(self._outbound_busy),
         }
+        data.update(self._counters)
+        if self.run_journal is not None:
+            try:
+                data["pending_runs"] = self.run_journal.count_pending()
+            except Exception:
+                data["pending_runs"] = 0
+        return data
+
+    # ------------------------------------------------------------------
+    # 断点恢复
+    # ------------------------------------------------------------------
+    async def _auto_resume(self) -> None:
+        """启动后稍等渠道就绪，再续跑上次进程留下的 running 回合。"""
+        try:
+            await asyncio.sleep(1.0)
+            count = await self.resume_interrupted()
+            if count:
+                logger.info("已从断点恢复 %d 个中断回合", count)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("自动恢复中断回合失败")
+
+    async def resume_interrupted(self) -> int:
+        """扫描并续跑所有中断回合；返回成功恢复的数量。
+
+        跳过本进程正在执行的 run，以及与当前活跃会话冲突的 run。
+        单个 run 失败只标记该 run，不阻断其它 run。
+        """
+        if not self.resume_enabled or self.run_journal is None:
+            return 0
+        resumed = 0
+        for record in self.run_journal.pending():
+            if record.run_id in self._live_runs:
+                continue
+            try:
+                # 与 handle_text 共用会话锁：恢复期间用户新发的消息不能插进来。
+                async with self._session_lock_for(record.session_key):
+                    if record.session_key in self._active_turns:
+                        continue
+                    if await self._resume_record(record):
+                        resumed += 1
+            except Exception:
+                logger.exception("恢复回合 %s 失败", record.run_id)
+                try:
+                    self.run_journal.mark(
+                        record.run_id,
+                        "failed",
+                        error="恢复过程中出错，已停止自动重放",
+                    )
+                except Exception:
+                    logger.exception("标记恢复失败状态出错")
+        return resumed
+
+    async def _resume_record(self, record: RunRecord) -> bool:
+        """从消息快照继续一轮；已完成/已被推进的回合不重放。"""
+        journal = self.run_journal
+        if journal is None:
+            return False
+        session = self.sessions.get_or_create(record.session_key)
+        if len(session.messages) > record.session_baseline:
+            # 进程可能在保存会话后、写完成状态前退出：回合已完整落盘。
+            tail = session.messages[record.session_baseline:]
+            if tail and tail[-1].role == "assistant":
+                journal.finish(
+                    record.run_id,
+                    "completed",
+                    answer=tail[-1].content,
+                )
+                logger.info("回合 %s 已落盘，补记完成状态", record.run_id)
+            else:
+                journal.mark(
+                    record.run_id,
+                    "interrupted",
+                    error="会话在中断后已被推进，未自动重放",
+                )
+                logger.info("回合 %s 之后会话已被推进，跳过恢复", record.run_id)
+            return False
+
+        messages: list[Message] = []
+        for payload in record.messages:
+            try:
+                messages.append(_message_from_dict(payload))
+            except (KeyError, TypeError, ValueError):
+                continue
+        if not messages:
+            journal.mark(
+                record.run_id, "interrupted", error="没有可重放的消息快照"
+            )
+            return False
+        ledger = journal.load_tool_ledger(record.run_id)
+        messages = _fill_unknown_tools(messages, ledger)
+
+        approval_override = None
+        if self.checkpoint_enabled:
+            pending = self.checkpoint_store.latest_pending_approval(
+                record.session_key
+            )
+            if pending is not None:
+                tool_call = (pending.pending_action or {}).get("tool_call") or {}
+                tool_name = str(tool_call.get("name") or "")
+                raw_arguments = tool_call.get("arguments")
+                tool_arguments = (
+                    raw_arguments
+                    if isinstance(raw_arguments, dict)
+                    else {}
+                )
+                if isinstance(raw_arguments, str):
+                    try:
+                        parsed = json.loads(raw_arguments) if raw_arguments.strip() else {}
+                    except json.JSONDecodeError:
+                        parsed = {}
+                    tool_arguments = parsed if isinstance(parsed, dict) else {}
+                channel = self.channels.get(record.channel)
+                approved = False
+                if channel is not None and tool_name:
+                    try:
+                        approved = bool(
+                            await channel.request_approval(
+                                session_key=record.session_key,
+                                sender=record.sender,
+                                tool_name=tool_name,
+                                arguments=tool_arguments,
+                            )
+                        )
+                    except Exception:
+                        logger.exception("续跑审批请求失败")
+                        approved = False
+                if not approved:
+                    # 未获批准：回滚文件，停止自动续跑，交给用户重新发起。
+                    try:
+                        checkpoint = self.checkpoint_store.load(pending.run_id)
+                        if checkpoint is not None:
+                            await asyncio.to_thread(checkpoint.rollback_workspace)
+                    except Exception:
+                        logger.exception("回滚待审批 checkpoint 失败")
+                    journal.mark(
+                        record.run_id,
+                        "interrupted",
+                        error=(
+                            f"工具 {tool_name or '(未知)'} 等待人工确认未获批准；"
+                            "已回滚文件并停止自动续跑。"
+                        ),
+                    )
+                    return False
+                used = {"done": False}
+
+                async def approval_override(name: str, arguments: dict) -> bool:
+                    if (
+                        not used["done"]
+                        and name == tool_name
+                        and arguments == tool_arguments
+                    ):
+                        used["done"] = True
+                        return True
+                    return False
+
+        journal.mark(record.run_id, "resuming")
+        journal.event(
+            record.run_id,
+            "resume",
+            {"messages": len(messages), "session": record.session_key},
+        )
+        self._live_runs.add(record.run_id)
+        resume_task = asyncio.current_task()
+        if resume_task is not None:
+            self._active_turns[record.session_key] = resume_task
+        usage = Usage()
+        self._counters["turns_total"] += 1
+        turn_token = set_turn_id(record.run_id)
+        log_event(
+            logger,
+            "turn.resume",
+            session=record.session_key,
+            channel=record.channel,
+            run=record.run_id,
+            messages=len(messages),
+            iterations=record.iterations,
+        )
+        self._set_turn_info(record.session_key, {
+            "run_id": record.run_id,
+            "turn_id": record.run_id,
+            "session": record.session_key,
+            "channel": record.channel,
+            "sender": record.sender,
+            "started_at": time.time(),
+            "phase": "resuming",
+            "iteration": record.iterations,
+            "last_tool": "",
+        })
+        scope_stack = contextlib.ExitStack()
+        if approval_override is not None:
+            scope_stack.enter_context(
+                request_scope(
+                    RequestContext(
+                        channel=record.channel,
+                        sender=record.sender,
+                        session_key=record.session_key,
+                        background_ready=False,
+                        approval=approval_override,
+                    )
+                )
+            )
+        try:
+            answer = await self._run_turn(
+                messages,
+                None,
+                None,
+                usage,
+                on_step=lambda current: journal.step(record.run_id, current),
+                on_tool_end=lambda call, ok, result: journal.tool_done(
+                    record.run_id,
+                    getattr(call, "id", ""),
+                    getattr(call, "name", ""),
+                    result,
+                    ok=ok,
+                ),
+            )
+            if record.user_text:
+                session.add_message(Message(role="user", content=record.user_text))
+            start = min(record.prompt_start, len(messages))
+            for message in messages[start:]:
+                session.add_message(message)
+            if not session.messages or session.messages[-1].role != "assistant":
+                session.add_message(Message(role="assistant", content=answer))
+            await self.sessions.save(session)
+            journal.finish(
+                record.run_id,
+                "completed",
+                answer=answer,
+                usage=usage.as_dict() or None,
+            )
+            self._counters["tokens_total"] += int(usage.total_tokens)
+            log_event(
+                logger,
+                "turn.end",
+                session=record.session_key,
+                channel=record.channel,
+                run=record.run_id,
+                resumed=True,
+                answer_chars=len(answer),
+                usage=usage.as_dict() or None,
+            )
+        finally:
+            scope_stack.close()
+            self._live_runs.discard(record.run_id)
+            if (
+                resume_task is not None
+                and self._active_turns.get(record.session_key) is resume_task
+            ):
+                self._active_turns.pop(record.session_key, None)
+            self._pop_turn_info(record.session_key)
+            reset_turn_id(turn_token)
+
+        if record.channel:
+            await self.bus.publish_outbound(
+                OutboundMessage(
+                    channel=record.channel,
+                    to=record.sender or "local",
+                    text=f"{answer}\n\n（已从上次中断处继续）",
+                    usage=usage.as_dict() or None,
+                )
+            )
+        logger.info(
+            "回合 %s 已从断点恢复（session=%s, messages=%d）",
+            record.run_id,
+            record.session_key,
+            len(messages),
+        )
+        return True
+
+    # ------------------------------------------------------------------
+    # 运行观测
+    # ------------------------------------------------------------------
+    def live_status(self) -> list[dict]:
+        """当前正在执行的回合摘要（不含正文，避免把隐私暴露给状态接口）。"""
+        now = time.time()
+        with self._turn_info_lock:
+            items = [dict(info) for info in self._turn_info.values()]
+        for item in items:
+            item["elapsed_seconds"] = round(
+                now - float(item.get("started_at", now)), 1
+            )
+        return sorted(items, key=lambda item: item["elapsed_seconds"], reverse=True)
+
+    def _set_turn_info(self, key: str, info: dict) -> None:
+        with self._turn_info_lock:
+            self._turn_info[key] = info
+
+    def _update_turn_info(self, key: str, **fields: object) -> None:
+        with self._turn_info_lock:
+            info = self._turn_info.get(key)
+            if info is not None:
+                info.update(fields)
+
+    def _pop_turn_info(self, key: str) -> None:
+        with self._turn_info_lock:
+            self._turn_info.pop(key, None)
 
     def _session_lock_for(self, key: str) -> asyncio.Lock:
         lock = self._session_locks.get(key)

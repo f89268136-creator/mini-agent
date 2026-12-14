@@ -69,6 +69,65 @@ class TurnCheckpoint:
     def file_count(self) -> int:
         return len(self._entries)
 
+    @classmethod
+    def restored(
+        cls, root: str | os.PathLike[str], session_key: str
+    ) -> "TurnCheckpoint":
+        """从磁盘恢复一个已存在的 checkpoint（跨进程恢复路径）。
+
+        正常工作区的目录是 ``root/<digest>/<uuid>``，uuid 只有创建者知道；
+        恢复时通过 glob 找到已写入的 manifest 并接管其所在目录。
+        """
+        instance = cls(root, session_key)
+        candidates = sorted(
+            instance.root.glob("*/*/manifest.json"),
+            key=lambda path: path.stat().st_mtime,
+            reverse=True,
+        )
+        if candidates:
+            instance.directory = candidates[0].parent
+            instance.restore_manifest()
+        return instance
+
+    def restore_manifest(self) -> int:
+        """从 manifest 恢复已捕获的条目；返回恢复的条目数。
+
+        进程重启后的跨进程恢复路径（``CheckpointStore.load``）必须调用本方法，
+        否则 rollback 面对的是空条目表——恢复 0 个文件还会删掉备份。
+        ``max_file_bytes`` 也按 manifest 中保存的值还原，避免新建实例的
+        默认值与捕获时的口径不一致。
+        """
+        try:
+            data = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return 0
+        with self._lock:
+            stored_mb = data.get("max_file_mb")
+            if isinstance(stored_mb, int) and stored_mb >= 1:
+                self.max_file_bytes = stored_mb * 1024 * 1024
+            entries = data.get("entries")
+            if not isinstance(entries, list):
+                return 0
+            restored = 0
+            for item in entries:
+                if not isinstance(item, dict):
+                    continue
+                path = item.get("path")
+                if not isinstance(path, str) or not path:
+                    continue
+                backup = item.get("backup")
+                mode = item.get("mode")
+                self._entries[path] = _Entry(
+                    path=path,
+                    existed=bool(item.get("existed")),
+                    backup=backup if isinstance(backup, str) else None,
+                    mode=mode if isinstance(mode, int) else None,
+                    skipped_large=bool(item.get("skipped_large")),
+                    capture_failed=bool(item.get("capture_failed")),
+                )
+                restored += 1
+            return restored
+
     def capture(self, path: str | os.PathLike[str]) -> bool:
         """保存 path 在本次修改前的状态；同一路径只保存一次。
 
@@ -172,6 +231,7 @@ class TurnCheckpoint:
             self.directory.mkdir(parents=True, exist_ok=True)
             payload: dict[str, Any] = {
                 "session_key": self.session_key,
+                "max_file_mb": self.max_file_bytes // (1024 * 1024),
                 "entries": [
                     {
                         "path": entry.path,
@@ -215,6 +275,7 @@ class CheckpointRecord:
     def to_dict(self) -> dict[str, Any]:
         return {
             "run_id": self.run_id,
+            "session_key": self.session_key,
             "status": self.status,
             "agent_state": self.agent_state,
             "conversation_pointer": self.conversation_pointer,
@@ -390,10 +451,21 @@ class CheckpointStore:
         except (OSError, json.JSONDecodeError):
             return None
         record = CheckpointRecord.from_dict(data)
-        workspace = TurnCheckpoint(
-            run_dir / "workspace", record.session_key, max_file_mb=50
-        )
+        # manifest 里保存了捕获时的条目与 max_file_mb；不回读的话
+        # 崩溃后恢复会变成"空回滚 + 删除备份"。
+        workspace = TurnCheckpoint.restored(run_dir / "workspace", record.session_key)
         return RunCheckpoint(record, run_dir, workspace)
+
+    def latest_pending_approval(self, session_key: str) -> CheckpointRecord | None:
+        """找到某会话最近一个卡在等待审批的 checkpoint。"""
+        for record in self.list(limit=200):
+            if (
+                record.session_key == session_key
+                and record.status == "waiting_approval"
+                and record.pending_action
+            ):
+                return record
+        return None
 
     def list(self, limit: int = 50) -> list[CheckpointRecord]:
         paths = sorted(
